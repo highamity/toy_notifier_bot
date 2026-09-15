@@ -47,6 +47,7 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(info)
         self.assertEqual(info.toy_id, "JR02269")
         self.assertIn("보행기", info.name)
+        self.assertEqual(info.branch, "명륜점")
         self.assertFalse(info.is_available)
         self.assertEqual(info.return_date, "2026-09-29")
         self.assertIn("대여중", info.status_text)
@@ -66,11 +67,12 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(items), 0)
 
         # Add toy
-        await self.store.add_toy(chat_id, "JR02269", "아가보행기1", "대여중 (2026-09-29 반납예정)", False)
+        await self.store.add_toy(chat_id, "JR02269", "아가보행기1", "명륜점", "대여중 (2026-09-29 반납예정)", False)
         items = await self.store.get_toys_for_chat(chat_id)
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0].toy_id, "JR02269")
         self.assertEqual(items[0].name, "아가보행기1")
+        self.assertEqual(items[0].branch, "명륜점")
         self.assertFalse(items[0].is_available)
 
         # Interval settings
@@ -95,6 +97,7 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         info = ToyInfo(
             toy_id="JR02269",
             name="아가보행기1",
+            branch="명륜점",
             is_available=False,
             status_text="대여중 (2026-09-29 반납예정)",
             return_date="2026-09-29",
@@ -105,6 +108,7 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         msg = _format_toy_details(info, 120)
         self.assertIn("아가보행기1", msg)
         self.assertIn("JR02269", msg)
+        self.assertIn("명륜점", msg)
         self.assertIn("대여중 (2026-09-29 반납예정)", msg)
         self.assertIn("2시간마다 확인", msg)
 

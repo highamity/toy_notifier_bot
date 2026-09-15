@@ -20,12 +20,20 @@ SITE_USER_AGENT = (
 )
 
 
+BRANCH_LIST = [
+    ("명륜동", "명륜점"),
+    ("창신동", "창신점"),
+    ("옥인동", "옥인점"),
+]
+
+
 @dataclass
 class ToyInfo:
     toy_id: str
     name: str
     is_available: bool
     status_text: str
+    branch: Optional[str] = None
     return_date: Optional[str] = None
     category: Optional[str] = None
     age_group: Optional[str] = None
@@ -39,6 +47,7 @@ class ToySearchResult:
     name: str
     status: str
     is_available: bool
+    branch: Optional[str] = None
 
 
 def _fetch_toy_sync(toy_id: str, timeout: float = 15.0) -> Optional[ToyInfo]:
@@ -141,13 +150,79 @@ def _fetch_toy_sync(toy_id: str, timeout: float = 15.0) -> Optional[ToyInfo]:
     )
 
 
+def _check_branch_for_toy_sync(
+    branch_query: str,
+    branch_label: str,
+    toy_id: str,
+    toy_name: str,
+    timeout: float = 10.0,
+) -> Optional[str]:
+    """Check if a specific branch search contains this toy."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    payload = {
+        "board": "list",
+        "categoryid": "04",
+        "menuid": "01",
+        "groupid": "02",
+        "partid": "00",
+        "boardtable": "alim",
+        "boardtype": "product",
+        "sch_st": "1",
+        "page": "1",
+        "sch_location": branch_query,
+        "sch_nm": toy_name,
+    }
+    encoded = urllib.parse.urlencode(payload).encode("utf-8")
+    req = urllib.request.Request(
+        SEARCH_URL,
+        data=encoded,
+        headers={
+            "User-Agent": SITE_USER_AGENT,
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
+            html = resp.read().decode("utf-8", errors="replace")
+        if f"boardView('{toy_id}')" in html or f'boardView("{toy_id}")' in html:
+            return branch_label
+    except Exception:
+        pass
+    return None
+
+
+async def resolve_branch(toy_id: str, toy_name: str, timeout: float = 10.0) -> str:
+    """Determine which branch (명륜점, 창신점, 옥인점) a toy belongs to."""
+    tasks = [
+        asyncio.to_thread(_check_branch_for_toy_sync, b_q, b_l, toy_id, toy_name, timeout)
+        for b_q, b_l in BRANCH_LIST
+    ]
+    results = await asyncio.gather(*tasks)
+    for res in results:
+        if res:
+            return res
+    return "지점 확인불가"
+
+
 async def get_toy_info(toy_id: str, timeout: float = 15.0) -> Optional[ToyInfo]:
-    """Asynchronously fetch and parse toy information by its ID."""
-    return await asyncio.to_thread(_fetch_toy_sync, toy_id, timeout)
+    """Asynchronously fetch and parse toy information by its ID, including branch resolution."""
+    info = await asyncio.to_thread(_fetch_toy_sync, toy_id, timeout)
+    if not info:
+        return None
+    info.branch = await resolve_branch(info.toy_id, info.name, timeout)
+    return info
 
 
-def _search_toys_sync(query: str, timeout: float = 15.0) -> list[ToySearchResult]:
-    """Synchronous search of toys by name query."""
+def _search_branch_sync(
+    branch_query: str,
+    branch_label: str,
+    query: str,
+    timeout: float = 15.0,
+) -> list[ToySearchResult]:
+    """Search toys within a specific branch."""
     clean_query = query.strip()
     if not clean_query:
         return []
@@ -166,7 +241,7 @@ def _search_toys_sync(query: str, timeout: float = 15.0) -> list[ToySearchResult
         "boardtype": "product",
         "sch_st": "1",
         "page": "1",
-        "sch_location": "",
+        "sch_location": branch_query,
         "sch_nm": clean_query,
     }
     encoded_data = urllib.parse.urlencode(payload).encode("utf-8")
@@ -183,7 +258,7 @@ def _search_toys_sync(query: str, timeout: float = 15.0) -> list[ToySearchResult
         with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
             html = resp.read().decode("utf-8", errors="replace")
     except Exception as e:
-        logger.error("Failed to search toys with query %s: %s", clean_query, e)
+        logger.error("Failed to search toys in %s with query %s: %s", branch_label, clean_query, e)
         return []
 
     lists = re.findall(r'<dl class="toySR_list">(.*?)</dl>', html, re.DOTALL)
@@ -206,6 +281,7 @@ def _search_toys_sync(query: str, timeout: float = 15.0) -> list[ToySearchResult
         results.append(ToySearchResult(
             toy_id=toy_id,
             name=name,
+            branch=branch_label,
             status=status_text or ("대여가능" if is_available else "대여중"),
             is_available=is_available,
         ))
@@ -213,6 +289,14 @@ def _search_toys_sync(query: str, timeout: float = 15.0) -> list[ToySearchResult
 
 
 async def search_toys(query: str, timeout: float = 15.0) -> list[ToySearchResult]:
-    """Asynchronously search toys by name query."""
-    return await asyncio.to_thread(_search_toys_sync, query, timeout)
+    """Asynchronously search toys across all branches (명륜점, 창신점, 옥인점)."""
+    tasks = [
+        asyncio.to_thread(_search_branch_sync, b_q, b_l, query, timeout)
+        for b_q, b_l in BRANCH_LIST
+    ]
+    results = await asyncio.gather(*tasks)
+    combined: list[ToySearchResult] = []
+    for r in results:
+        combined.extend(r)
+    return combined
 

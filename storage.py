@@ -15,6 +15,7 @@ class MonitoredToy:
     chat_id: int
     toy_id: str
     name: str
+    branch: Optional[str]
     last_status: str
     is_available: bool
     last_checked_at: Optional[str]
@@ -43,6 +44,7 @@ class ToyStore:
                         chat_id INTEGER NOT NULL,
                         toy_id TEXT NOT NULL,
                         name TEXT NOT NULL,
+                        branch TEXT,
                         last_status TEXT,
                         is_available INTEGER NOT NULL DEFAULT 0,
                         last_checked_at TEXT,
@@ -51,6 +53,10 @@ class ToyStore:
                     )
                     """
                 )
+                try:
+                    conn.execute("ALTER TABLE monitored_toys ADD COLUMN branch TEXT")
+                except sqlite3.OperationalError:
+                    pass
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS chat_settings (
@@ -68,11 +74,12 @@ class ToyStore:
         chat_id: int,
         toy_id: str,
         name: str,
+        branch: str,
         last_status: str,
         is_available: bool,
     ) -> None:
         await asyncio.to_thread(
-            self._add_toy_sync, chat_id, toy_id.upper(), name, last_status, is_available
+            self._add_toy_sync, chat_id, toy_id.upper(), name, branch, last_status, is_available
         )
 
     def _add_toy_sync(
@@ -80,6 +87,7 @@ class ToyStore:
         chat_id: int,
         toy_id: str,
         name: str,
+        branch: str,
         last_status: str,
         is_available: bool,
     ) -> None:
@@ -88,15 +96,16 @@ class ToyStore:
             try:
                 conn.execute(
                     """
-                    INSERT INTO monitored_toys (chat_id, toy_id, name, last_status, is_available, last_checked_at)
-                    VALUES (?, ?, ?, ?, ?, datetime('now', 'localtime'))
+                    INSERT INTO monitored_toys (chat_id, toy_id, name, branch, last_status, is_available, last_checked_at)
+                    VALUES (?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))
                     ON CONFLICT(chat_id, toy_id) DO UPDATE SET
                         name = excluded.name,
+                        branch = excluded.branch,
                         last_status = excluded.last_status,
                         is_available = excluded.is_available,
                         last_checked_at = datetime('now', 'localtime')
                     """,
-                    (chat_id, toy_id, name, last_status, 1 if is_available else 0),
+                    (chat_id, toy_id, name, branch, last_status, 1 if is_available else 0),
                 )
                 conn.commit()
             finally:
@@ -127,7 +136,7 @@ class ToyStore:
             try:
                 cur = conn.execute(
                     """
-                    SELECT chat_id, toy_id, name, last_status, is_available, last_checked_at, created_at
+                    SELECT chat_id, toy_id, name, branch, last_status, is_available, last_checked_at, created_at
                     FROM monitored_toys
                     WHERE chat_id = ?
                     ORDER BY created_at ASC
@@ -140,6 +149,7 @@ class ToyStore:
                         chat_id=row["chat_id"],
                         toy_id=row["toy_id"],
                         name=row["name"],
+                        branch=row["branch"] or "",
                         last_status=row["last_status"] or "",
                         is_available=bool(row["is_available"]),
                         last_checked_at=row["last_checked_at"],
@@ -159,7 +169,7 @@ class ToyStore:
             try:
                 cur = conn.execute(
                     """
-                    SELECT chat_id, toy_id, name, last_status, is_available, last_checked_at, created_at
+                    SELECT chat_id, toy_id, name, branch, last_status, is_available, last_checked_at, created_at
                     FROM monitored_toys
                     ORDER BY chat_id, created_at ASC
                     """
@@ -170,6 +180,7 @@ class ToyStore:
                         chat_id=row["chat_id"],
                         toy_id=row["toy_id"],
                         name=row["name"],
+                        branch=row["branch"] or "",
                         last_status=row["last_status"] or "",
                         is_available=bool(row["is_available"]),
                         last_checked_at=row["last_checked_at"],

@@ -71,6 +71,8 @@ def _format_toy_details(info: ToyInfo, interval_minutes: int) -> str:
         f"• <b>물품명</b>: {info.name}",
         f"• <b>고유번호</b>: <code>{info.toy_id}</code>",
     ]
+    if info.branch:
+        lines.append(f"• <b>지점</b>: 🏠 <b>{info.branch}</b>")
     if info.category:
         lines.append(f"• <b>분류</b>: {info.category}")
     if info.age_group:
@@ -163,8 +165,9 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             ]
             for i, r in enumerate(results[:10], start=1):
                 status_emoji = "🟢" if r.is_available else "🔴"
+                branch_tag = f" | 🏠 <b>{r.branch}</b>" if r.branch else ""
                 lines.append(
-                    f"{i}. <b>{r.name}</b> (<code>{r.toy_id}</code>)\n"
+                    f"{i}. <b>{r.name}</b> (<code>{r.toy_id}</code>){branch_tag}\n"
                     f"   상태: {status_emoji} {r.status}\n"
                     f"   👉 <code>/추가 {r.toy_id}</code>\n"
                 )
@@ -184,6 +187,7 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat_id=chat.id,
         toy_id=info.toy_id,
         name=info.name,
+        branch=info.branch or "",
         last_status=info.status_text,
         is_available=info.is_available,
     )
@@ -241,8 +245,9 @@ async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     ]
     for i, r in enumerate(results[:10], start=1):
         status_emoji = "🟢" if r.is_available else "🔴"
+        branch_tag = f" | 🏠 <b>{r.branch}</b>" if r.branch else ""
         lines.append(
-            f"{i}. <b>{r.name}</b> (<code>{r.toy_id}</code>)\n"
+            f"{i}. <b>{r.name}</b> (<code>{r.toy_id}</code>){branch_tag}\n"
             f"   상태: {status_emoji} {r.status}\n"
             f"   👉 <code>/추가 {r.toy_id}</code>\n"
         )
@@ -307,8 +312,9 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     lines = [f"📋 <b>감시 중인 물품 목록 ({len(toys)}개)</b>", f"⏱ 감시 주기: <b>{_format_interval(interval)}마다</b>\n"]
     for i, t in enumerate(toys, start=1):
         status_emoji = "🟢" if t.is_available else "🔴"
+        branch_str = f" [{t.branch}]" if t.branch else ""
         lines.append(
-            f"{i}. <b>{t.name}</b> (<code>{t.toy_id}</code>)\n"
+            f"{i}. <b>{t.name}</b> (<code>{t.toy_id}</code>){branch_str}\n"
             f"   상태: {status_emoji} {t.last_status}\n"
             f"   확인: {t.last_checked_at or '확인중'}"
         )
@@ -339,13 +345,15 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         if info:
             await STORE.update_toy_status(chat.id, info.toy_id, info.status_text, info.is_available)
             status_emoji = "🟢" if info.is_available else "🔴"
+            branch_str = f" [{info.branch}]" if info.branch else ""
             lines.append(
-                f"• <b>{info.name}</b> (<code>{info.toy_id}</code>)\n"
+                f"• <b>{info.name}</b> (<code>{info.toy_id}</code>){branch_str}\n"
                 f"  상태: {status_emoji} <b>{info.status_text}</b>"
             )
         else:
+            branch_str = f" [{t.branch}]" if t.branch else ""
             lines.append(
-                f"• <b>{t.name}</b> (<code>{t.toy_id}</code>)\n"
+                f"• <b>{t.name}</b> (<code>{t.toy_id}</code>){branch_str}\n"
                 f"  상태: ⚠️ 조회 실패"
             )
 
@@ -460,10 +468,13 @@ async def monitor_worker(application: Application) -> None:
                             # Check if became available (was False -> now True)
                             if not toy.is_available and info.is_available:
                                 logger.info("TOY AVAILABLE! Chat: %d, Toy: %s (%s)", chat_id, toy.toy_id, toy.name)
+                                branch_header = f" [{info.branch}]" if info.branch else ""
+                                branch_line = f"• <b>지점</b>: 🏠 <b>{info.branch}</b>\n" if info.branch else ""
                                 alert_text = (
                                     f"🎉 <b>[대여 가능 알림!]</b>\n\n"
-                                    f"기다리시던 <b>{info.name}</b> (<code>{info.toy_id}</code>)의 대여가 가능해졌습니다!\n\n"
-                                    f"• 현재상태: 🟢 <b>{info.status_text}</b>\n"
+                                    f"기다리시던 <b>{info.name}</b> (<code>{info.toy_id}</code>){branch_header}의 대여가 가능해졌습니다!\n\n"
+                                    f"{branch_line}"
+                                    f"• <b>현재상태</b>: 🟢 <b>{info.status_text}</b>\n"
                                     f"• 지금 바로 예약 페이지에서 신청하세요!\n\n"
                                     f"🔗 <a href='{RESERVATION_URL}'>장난감 예약 바로가기</a>"
                                 )
