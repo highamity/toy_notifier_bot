@@ -298,29 +298,30 @@ async def cmd_interval(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     )
 
 
-async def handle_exclamation_commands(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle commands starting with '!' for parity with notice_bot."""
+async def handle_korean_commands(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle Korean commands starting with '/' or '!' (e.g. /추가, !추가, /목록, !목록)."""
     msg = update.effective_message
     if not msg or not msg.text:
         return
     text = msg.text.strip()
-    if not text.startswith("!"):
+    if not (text.startswith("!") or text.startswith("/")):
         return
 
     parts = text.split()
-    cmd = parts[0]
+    # Strip leading '/' or '!' and remove '@botname' if present in group chats
+    cmd = parts[0].lstrip("/!").split("@")[0].strip()
 
-    if cmd in ("!추가", "!등록"):
+    if cmd in ("추가", "등록"):
         await cmd_add(update, context)
-    elif cmd in ("!삭제", "!해제"):
+    elif cmd in ("삭제", "해제"):
         await cmd_remove(update, context)
-    elif cmd in ("!목록", "!리스트"):
+    elif cmd in ("목록", "리스트"):
         await cmd_list(update, context)
-    elif cmd in ("!상태", "!확인"):
+    elif cmd in ("상태", "확인"):
         await cmd_status(update, context)
-    elif cmd in ("!주기", "!간격"):
+    elif cmd in ("주기", "간격"):
         await cmd_interval(update, context)
-    elif cmd in ("!도움말", "!help", "!시작"):
+    elif cmd in ("도움말", "help", "시작"):
         await cmd_help(update, context)
 
 
@@ -428,18 +429,21 @@ def main() -> None:
         .build()
     )
 
-    # Command handlers
+    # ASCII Command handlers (Telegram strictly requires ASCII a-z, 0-9, _)
     app.add_handler(CommandHandler(["start"], cmd_start))
-    app.add_handler(CommandHandler(["help", "도움말"], cmd_help))
-    app.add_handler(CommandHandler(["추가", "add"], cmd_add))
-    app.add_handler(CommandHandler(["삭제", "del", "remove"], cmd_remove))
-    app.add_handler(CommandHandler(["목록", "list"], cmd_list))
-    app.add_handler(CommandHandler(["상태", "status", "check"], cmd_status))
-    app.add_handler(CommandHandler(["주기", "interval"], cmd_interval))
+    app.add_handler(CommandHandler(["help"], cmd_help))
+    app.add_handler(CommandHandler(["add"], cmd_add))
+    app.add_handler(CommandHandler(["del", "remove"], cmd_remove))
+    app.add_handler(CommandHandler(["list"], cmd_list))
+    app.add_handler(CommandHandler(["status", "check"], cmd_status))
+    app.add_handler(CommandHandler(["interval"], cmd_interval))
 
-    # Support '!' prefix commands (e.g. !추가, !목록, !상태, !주기, !삭제)
+    # Support Korean commands with '/' or '!' prefix (e.g. /추가, !추가, /목록, !목록, /상태, !상태 등)
     app.add_handler(
-        MessageHandler(filters.TEXT & filters.Regex(r"^![가-힣a-zA-Z]"), handle_exclamation_commands)
+        MessageHandler(
+            filters.TEXT & filters.Regex(r"^[/!][가-힣]"),
+            handle_korean_commands,
+        )
     )
 
     logger.info("Starting toy notifier bot...")

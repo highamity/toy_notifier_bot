@@ -20,7 +20,7 @@ from bot import (
     cmd_remove,
     cmd_start,
     cmd_status,
-    handle_exclamation_commands,
+    handle_korean_commands,
 )
 from crawler import ToyInfo, get_toy_info
 from storage import ToyStore
@@ -159,13 +159,19 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         items = await self.store.get_toys_for_chat(chat_id)
         self.assertEqual(len(items), 0)
 
-        # 6. Exclamation command: !추가 JR02269
-        update.effective_message.text = "!추가 JR02269"
+        # 6. Korean slash command: /추가 JR02269
+        update.effective_message.text = "/추가 JR02269"
         context.args = []
-        await handle_exclamation_commands(update, context)
+        await handle_korean_commands(update, context)
         items = await self.store.get_toys_for_chat(chat_id)
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0].toy_id, "JR02269")
+
+        # 7. Exclamation command: !삭제 JR02269
+        update.effective_message.text = "!삭제 JR02269"
+        await handle_korean_commands(update, context)
+        items = await self.store.get_toys_for_chat(chat_id)
+        self.assertEqual(len(items), 0)
 
 
 if __name__ == "__main__":
