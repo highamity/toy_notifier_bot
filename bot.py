@@ -34,7 +34,7 @@ from telegram.ext import (
     filters,
 )
 
-from crawler import ToyInfo, get_toy_info
+from crawler import ToyInfo, ToySearchResult, get_toy_info, search_toys
 from storage import ToyStore
 
 logging.basicConfig(
@@ -79,15 +79,16 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     text = (
         "👋 <b>종로구 장난감도서관 대여 감시 봇</b>입니다.\n\n"
-        "원하는 장난감의 고유번호를 등록하면 <b>대여가능</b>으로 변경되는 즉시 알림을 드립니다!\n\n"
+        "원하는 장난감의 물품명이나 고유번호를 등록하면 <b>대여가능</b>으로 변경되는 즉시 알림을 드립니다!\n\n"
         "<b>📌 명령어 안내</b>\n"
-        "• <code>/추가 &lt;고유번호&gt;</code> : 감시할 장난감 추가 (예: <code>/추가 JR02269</code>)\n"
+        "• <code>/추가 &lt;물품명 또는 고유번호&gt;</code> : 감시할 장난감 추가 (예: <code>/추가 아가보행기1</code> 또는 <code>/추가 JR02269</code>)\n"
+        "• <code>/검색 &lt;물품명&gt;</code> : 도서관 장난감 검색 및 대여 가능 여부 확인 (예: <code>/검색 보행기</code>)\n"
         "• <code>/목록</code> : 현재 감시 중인 장난감 목록 조회\n"
         "• <code>/상태</code> : 등록된 장난감 실시간 상태 즉시 확인\n"
         "• <code>/주기 &lt;분&gt;</code> : 감시 주기 변경 (예: <code>/주기 5</code>, 기본 10분)\n"
         "• <code>/삭제 &lt;고유번호&gt;</code> : 감시 목록에서 삭제 (예: <code>/삭제 JR02269</code>)\n"
         "• <code>/도움말</code> : 사용법 다시 보기\n\n"
-        "💡 <i>명령어는 <code>!추가</code>, <code>!목록</code> 형태로도 사용 가능합니다.</i>"
+        "💡 <i>명령어는 <code>!추가</code>, <code>!검색</code>, <code>!목록</code> 형태로도 사용 가능합니다.</i>"
     )
     await msg.reply_text(text, parse_mode=ParseMode.HTML)
 
@@ -105,30 +106,69 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     # Extract argument
     args = context.args or []
     if not args:
-        # Check if text was like "!추가 JR02269"
         raw_text = (msg.text or "").strip()
         parts = raw_text.split()
         if len(parts) >= 2:
             args = parts[1:]
         else:
             await msg.reply_text(
-                "사용법: <code>/추가 &lt;고유번호&gt;</code>\n"
-                "예시: <code>/추가 JR02269</code> (아가보행기1)",
+                "사용법: <code>/추가 &lt;물품명 또는 고유번호&gt;</code>\n"
+                "예시 1: <code>/추가 JR02269</code> (고유번호)\n"
+                "예시 2: <code>/추가 아가보행기1</code> (물품명)",
                 parse_mode=ParseMode.HTML,
             )
             return
 
-    toy_id = args[0].strip().upper()
-    await msg.reply_text(f"🔍 고유번호 <code>{toy_id}</code> 물품 정보를 확인 중입니다...", parse_mode=ParseMode.HTML)
+    query = " ".join(args).strip()
+    await msg.reply_text(f"🔍 '<code>{query}</code>' 정보를 확인 중입니다...", parse_mode=ParseMode.HTML)
 
-    info = await get_toy_info(toy_id)
+    # 1. Check if direct toy ID lookup works (e.g. JR02269)
+    info = await get_toy_info(query)
+
+    # 2. If not found by direct ID, search by toy name
     if not info:
-        await msg.reply_text(
-            f"❌ 고유번호 <code>{toy_id}</code>에 해당하는 물품을 찾을 수 없습니다.\n"
-            "웹사이트에서 고유번호(예: JR02269)를 다시 확인해주세요.",
-            parse_mode=ParseMode.HTML,
-        )
-        return
+        results = await search_toys(query)
+        if not results:
+            await msg.reply_text(
+                f"❌ '<b>{query}</b>'에 해당하는 물품 또는 고유번호를 찾을 수 없습니다.\n"
+                "물품명이나 고유번호(예: <code>JR02269</code>)를 다시 확인해주세요.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        norm_query = query.replace(" ", "").lower()
+        exact_matches = [
+            r for r in results if r.name.replace(" ", "").lower() == norm_query
+        ]
+
+        target_id: str | None = None
+        if len(results) == 1:
+            target_id = results[0].toy_id
+        elif len(exact_matches) == 1:
+            target_id = exact_matches[0].toy_id
+        else:
+            # Multiple results found - list them so user can pick
+            lines = [
+                f"🔍 '<b>{query}</b>' 검색 결과 <b>{len(results)}건</b>이 발견되었습니다.\n"
+                "아래 목록에서 등록을 원하는 물품의 명령어를 눌러주세요:\n"
+            ]
+            for i, r in enumerate(results[:10], start=1):
+                status_emoji = "🟢" if r.is_available else "🔴"
+                lines.append(
+                    f"{i}. <b>{r.name}</b> (<code>{r.toy_id}</code>)\n"
+                    f"   상태: {status_emoji} {r.status}\n"
+                    f"   👉 <code>/추가 {r.toy_id}</code>\n"
+                )
+            if len(results) > 10:
+                lines.append(f"<i>(총 {len(results)}건 중 상위 10건 표시. 더 정확한 물품명을 입력하시면 바로 등록됩니다)</i>\n")
+            lines.append(f"🔗 <a href='{RESERVATION_URL}'>장난감도서관 예약 페이지</a>")
+            await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+            return
+
+        info = await get_toy_info(target_id)
+        if not info:
+            await msg.reply_text("❌ 물품 상세 정보를 불러오지 못했습니다. 잠시 후 다시 시도해주세요.")
+            return
 
     interval = await STORE.get_interval(chat.id, DEFAULT_INTERVAL_MINUTES)
     await STORE.add_toy(
@@ -153,6 +193,54 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         reply_msg += "🔔 대여가능으로 변경되는 즉시 이 채팅방으로 알림을 보내드립니다."
 
     await msg.reply_text(reply_msg, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+
+async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Search toys by keyword and show list with /추가 commands."""
+    msg = update.effective_message
+    if not msg:
+        return
+
+    args = context.args or []
+    if not args:
+        raw_text = (msg.text or "").strip()
+        parts = raw_text.split()
+        if len(parts) >= 2:
+            args = parts[1:]
+        else:
+            await msg.reply_text(
+                "사용법: <code>/검색 &lt;물품명&gt;</code>\n"
+                "예시: <code>/검색 보행기</code> 또는 <code>/검색 미끄럼틀</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+    query = " ".join(args).strip()
+    await msg.reply_text(f"🔍 '<b>{query}</b>' 장난감을 검색 중입니다...", parse_mode=ParseMode.HTML)
+
+    results = await search_toys(query)
+    if not results:
+        await msg.reply_text(
+            f"❌ '<b>{query}</b>' 검색 결과가 없습니다.\n다른 단어로 다시 검색해보세요.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    lines = [
+        f"🔍 '<b>{query}</b>' 검색 결과 <b>{len(results)}건</b>\n"
+        "감시를 원하는 물품의 명령어를 누르면 등록됩니다:\n"
+    ]
+    for i, r in enumerate(results[:10], start=1):
+        status_emoji = "🟢" if r.is_available else "🔴"
+        lines.append(
+            f"{i}. <b>{r.name}</b> (<code>{r.toy_id}</code>)\n"
+            f"   상태: {status_emoji} {r.status}\n"
+            f"   👉 <code>/추가 {r.toy_id}</code>\n"
+        )
+    if len(results) > 10:
+        lines.append(f"<i>(총 {len(results)}건 중 상위 10건 표시)</i>\n")
+    lines.append(f"🔗 <a href='{RESERVATION_URL}'>장난감도서관 바로가기</a>")
+    await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
 
 
 async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -313,6 +401,8 @@ async def handle_korean_commands(update: Update, context: ContextTypes.DEFAULT_T
 
     if cmd in ("추가", "등록"):
         await cmd_add(update, context)
+    elif cmd in ("검색", "찾기"):
+        await cmd_search(update, context)
     elif cmd in ("삭제", "해제"):
         await cmd_remove(update, context)
     elif cmd in ("목록", "리스트"):
@@ -433,6 +523,7 @@ def main() -> None:
     app.add_handler(CommandHandler(["start"], cmd_start))
     app.add_handler(CommandHandler(["help"], cmd_help))
     app.add_handler(CommandHandler(["add"], cmd_add))
+    app.add_handler(CommandHandler(["search"], cmd_search))
     app.add_handler(CommandHandler(["del", "remove"], cmd_remove))
     app.add_handler(CommandHandler(["list"], cmd_list))
     app.add_handler(CommandHandler(["status", "check"], cmd_status))

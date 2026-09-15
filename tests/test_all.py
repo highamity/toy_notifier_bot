@@ -173,6 +173,20 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         items = await self.store.get_toys_for_chat(chat_id)
         self.assertEqual(len(items), 0)
 
+        # 8. Add by exact product name: /추가 아가보행기1
+        update.effective_message.text = "/추가 아가보행기1"
+        await handle_korean_commands(update, context)
+        items = await self.store.get_toys_for_chat(chat_id)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].toy_id, "JR02269")
+
+        # 9. Search command: /검색 보행기
+        update.effective_message.text = "/검색 보행기"
+        await handle_korean_commands(update, context)
+        search_reply = update.effective_message.reply_text.call_args[0][0]
+        self.assertIn("검색 결과", search_reply)
+        self.assertIn("아가보행기", search_reply)
+
 
 if __name__ == "__main__":
     unittest.main()

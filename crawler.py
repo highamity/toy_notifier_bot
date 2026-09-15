@@ -33,6 +33,14 @@ class ToyInfo:
     pickup_method: Optional[str] = None
 
 
+@dataclass
+class ToySearchResult:
+    toy_id: str
+    name: str
+    status: str
+    is_available: bool
+
+
 def _fetch_toy_sync(toy_id: str, timeout: float = 15.0) -> Optional[ToyInfo]:
     """Synchronous fetch and parse of a toy's detail page by its unique ID."""
     clean_id = toy_id.strip().upper()
@@ -136,3 +144,75 @@ def _fetch_toy_sync(toy_id: str, timeout: float = 15.0) -> Optional[ToyInfo]:
 async def get_toy_info(toy_id: str, timeout: float = 15.0) -> Optional[ToyInfo]:
     """Asynchronously fetch and parse toy information by its ID."""
     return await asyncio.to_thread(_fetch_toy_sync, toy_id, timeout)
+
+
+def _search_toys_sync(query: str, timeout: float = 15.0) -> list[ToySearchResult]:
+    """Synchronous search of toys by name query."""
+    clean_query = query.strip()
+    if not clean_query:
+        return []
+
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    payload = {
+        "board": "list",
+        "categoryid": "04",
+        "menuid": "01",
+        "groupid": "02",
+        "partid": "00",
+        "boardtable": "alim",
+        "boardtype": "product",
+        "sch_st": "1",
+        "page": "1",
+        "sch_location": "",
+        "sch_nm": clean_query,
+    }
+    encoded_data = urllib.parse.urlencode(payload).encode("utf-8")
+    req = urllib.request.Request(
+        SEARCH_URL,
+        data=encoded_data,
+        headers={
+            "User-Agent": SITE_USER_AGENT,
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+    )
+
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
+            html = resp.read().decode("utf-8", errors="replace")
+    except Exception as e:
+        logger.error("Failed to search toys with query %s: %s", clean_query, e)
+        return []
+
+    lists = re.findall(r'<dl class="toySR_list">(.*?)</dl>', html, re.DOTALL)
+    results: list[ToySearchResult] = []
+    for item in lists:
+        m_view = re.search(r"boardView\('([^']+)'\)", item)
+        if not m_view:
+            continue
+        toy_id = m_view.group(1).strip()
+
+        m_name = re.search(r"<span[^>]*class=['\"][^'\"]*toy_name[^'\"]*['\"][^>]*>(.*?)</span>", item, re.DOTALL)
+        name = re.sub(r"<[^>]+>", "", m_name.group(1)).strip() if m_name else ""
+
+        m_status = re.search(r"<span[^>]*class=['\"][^'\"]*toy_status_Btn[^'\"]*['\"][^>]*>(.*?)</span>", item)
+        raw_status_span = m_status.group(0) if m_status else ""
+        status_text = re.sub(r"<[^>]+>", "", m_status.group(1)).strip() if m_status else ""
+
+        is_available = "toy_status_able" in raw_status_span or "대여가능" in status_text
+
+        results.append(ToySearchResult(
+            toy_id=toy_id,
+            name=name,
+            status=status_text or ("대여가능" if is_available else "대여중"),
+            is_available=is_available,
+        ))
+    return results
+
+
+async def search_toys(query: str, timeout: float = 15.0) -> list[ToySearchResult]:
+    """Asynchronously search toys by name query."""
+    return await asyncio.to_thread(_search_toys_sync, query, timeout)
+
