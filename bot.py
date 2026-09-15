@@ -47,11 +47,20 @@ DEFAULT_DB_PATH = Path(__file__).resolve().parent / "toys.db"
 DB_PATH = Path(os.environ.get("TOY_DB_PATH", str(DEFAULT_DB_PATH)))
 STORE = ToyStore(DB_PATH)
 
-DEFAULT_INTERVAL_MINUTES = int(os.environ.get("CHECK_INTERVAL_MINUTES", "10"))
+DEFAULT_INTERVAL_MINUTES = int(os.environ.get("CHECK_INTERVAL_MINUTES", "120"))
 MIN_INTERVAL_MINUTES = 1
 MAX_INTERVAL_MINUTES = 1440
 
 RESERVATION_URL = "https://www.jnccic.or.kr/main/main.php?categoryid=04&menuid=01&groupid=02"
+
+
+def _format_interval(minutes: int) -> str:
+    """Format minutes into human-friendly string (e.g. 2시간, 1시간 30분, 10분)."""
+    if minutes >= 60 and minutes % 60 == 0:
+        return f"{minutes // 60}시간"
+    elif minutes >= 60:
+        return f"{minutes // 60}시간 {minutes % 60}분"
+    return f"{minutes}분"
 
 
 def _format_toy_details(info: ToyInfo, interval_minutes: int) -> str:
@@ -69,7 +78,7 @@ def _format_toy_details(info: ToyInfo, interval_minutes: int) -> str:
     if info.pickup_method:
         lines.append(f"• <b>수령방법</b>: {info.pickup_method}")
     lines.append(f"• <b>현재상태</b>: {status_emoji} <b>{info.status_text}</b>")
-    lines.append(f"• <b>감시주기</b>: {interval_minutes}분마다 확인")
+    lines.append(f"• <b>감시주기</b>: {_format_interval(interval_minutes)}마다 확인")
     return "\n".join(lines)
 
 
@@ -85,7 +94,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• <code>/검색 &lt;물품명&gt;</code> : 도서관 장난감 검색 및 대여 가능 여부 확인 (예: <code>/검색 보행기</code>)\n"
         "• <code>/목록</code> : 현재 감시 중인 장난감 목록 조회\n"
         "• <code>/상태</code> : 등록된 장난감 실시간 상태 즉시 확인\n"
-        "• <code>/주기 &lt;분&gt;</code> : 감시 주기 변경 (예: <code>/주기 5</code>, 기본 10분)\n"
+        "• <code>/주기 &lt;분&gt;</code> : 감시 주기 변경 (예: <code>/주기 120</code>, 기본 2시간)\n"
         "• <code>/삭제 &lt;고유번호&gt;</code> : 감시 목록에서 삭제 (예: <code>/삭제 JR02269</code>)\n"
         "• <code>/도움말</code> : 사용법 다시 보기\n\n"
         "💡 <i>명령어는 <code>!추가</code>, <code>!검색</code>, <code>!목록</code> 형태로도 사용 가능합니다.</i>"
@@ -295,7 +304,7 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
 
-    lines = [f"📋 <b>감시 중인 물품 목록 ({len(toys)}개)</b>", f"⏱ 감시 주기: <b>{interval}분마다</b>\n"]
+    lines = [f"📋 <b>감시 중인 물품 목록 ({len(toys)}개)</b>", f"⏱ 감시 주기: <b>{_format_interval(interval)}마다</b>\n"]
     for i, t in enumerate(toys, start=1):
         status_emoji = "🟢" if t.is_available else "🔴"
         lines.append(
@@ -360,9 +369,9 @@ async def cmd_interval(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     current = await STORE.get_interval(chat.id, DEFAULT_INTERVAL_MINUTES)
     if not args:
         await msg.reply_text(
-            f"⏱ 현재 감시 주기는 <b>{current}분</b>입니다.\n\n"
+            f"⏱ 현재 감시 주기는 <b>{_format_interval(current)}</b>({current}분)입니다.\n\n"
             f"주기를 변경하려면 <code>/주기 &lt;분&gt;</code> 형태로 입력하세요.\n"
-            f"예시: <code>/주기 5</code> ({MIN_INTERVAL_MINUTES}~{MAX_INTERVAL_MINUTES}분 사이)",
+            f"예시: <code>/주기 120</code> (2시간), <code>/주기 60</code> (1시간)",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -374,14 +383,14 @@ async def cmd_interval(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     except ValueError:
         await msg.reply_text(
             f"⚠️ 주기는 {MIN_INTERVAL_MINUTES}분에서 {MAX_INTERVAL_MINUTES}분 사이의 정수로 입력해주세요.\n"
-            "예시: <code>/주기 5</code>",
+            "예시: <code>/주기 120</code> (2시간), <code>/주기 60</code> (1시간)",
             parse_mode=ParseMode.HTML,
         )
         return
 
     await STORE.set_interval(chat.id, minutes)
     await msg.reply_text(
-        f"✅ 감시 주기가 <b>{minutes}분</b>으로 변경되었습니다.",
+        f"✅ 감시 주기가 <b>{_format_interval(minutes)}</b>({minutes}분)으로 변경되었습니다.",
         parse_mode=ParseMode.HTML,
     )
 

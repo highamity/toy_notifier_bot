@@ -4,7 +4,7 @@
 
 - **원하는 물품 자유 추가**: 보행기뿐만 아니라 고유번호(예: `JR02269`)로 어떤 장난감이든 등록 가능
 - **즉시 검증 및 상태 안내**: 고유번호를 입력하면 제품명, 분류, 현재 상태(대여중/반납예정일/대여가능)를 즉시 조회하여 회신
-- **주기 설정 가능**: `/주기 <분>` 명령어로 감시 주기(예: 5분, 10분 등)를 채팅방별로 실시간 변경
+- **주기 설정 가능**: `/주기 <분>` 명령어로 감시 주기(기본 2시간/120분)를 채팅방별로 실시간 변경
 - **초경량 설계**: 무거운 브라우저 없이 가벼운 HTTP 통신으로 동작하여 TS-251 NAS(셀러론/저전력)에 최적화 (메모리 20~30MB 수준)
 
 ---
@@ -19,7 +19,7 @@
 | `/검색 <물품명>` | 장난감도서관 물품 및 현재 대여 가능 여부 검색 | `/검색 보행기` |
 | `/목록` | 현재 감시 중인 장난감 목록 및 최근 상태 확인 | `/목록` |
 | `/상태` | 등록된 모든 장난감의 실시간 상태 즉시 조회 | `/상태` |
-| `/주기 <분>` | 감시 주기 변경 (기본값: 10분) | `/주기 5` |
+| `/주기 <분>` | 감시 주기 변경 (기본값: 120분 - 2시간) | `/주기 120` 또는 `/주기 60` |
 | `/삭제 <고유번호>` | 감시 목록에서 장난감 삭제 | `/삭제 JR02269` |
 | `/도움말` | 사용법 및 도움말 표시 | `/도움말` |
 
@@ -58,7 +58,7 @@ docker build -t toy-notifier-bot .
 docker run -d --name toy-notifier-bot \
   --restart unless-stopped \
   -e TELEGRAM_BOT_TOKEN="YOUR_BOT_TOKEN_HERE" \
-  -e CHECK_INTERVAL_MINUTES=10 \
+  -e CHECK_INTERVAL_MINUTES=120 \
   -v /share/Container/toy_bot_data:/data \
   toy-notifier-bot
 ```
@@ -73,7 +73,7 @@ docker rm toy-notifier-bot
 docker run -d --name toy-notifier-bot \
   --restart unless-stopped \
   -e TELEGRAM_BOT_TOKEN="YOUR_BOT_TOKEN_HERE" \
-  -e CHECK_INTERVAL_MINUTES=10 \
+  -e CHECK_INTERVAL_MINUTES=120 \
   -v /share/Container/toy_bot_data:/data \
   toy-notifier-bot
 ```

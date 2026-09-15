@@ -9,6 +9,6 @@ COPY crawler.py storage.py bot.py ./
 
 ENV PYTHONUNBUFFERED=1
 ENV TOY_DB_PATH=/data/toys.db
-ENV CHECK_INTERVAL_MINUTES=10
+ENV CHECK_INTERVAL_MINUTES=120
 
 CMD ["python", "bot.py"]

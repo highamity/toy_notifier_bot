@@ -55,7 +55,7 @@ class ToyStore:
                     """
                     CREATE TABLE IF NOT EXISTS chat_settings (
                         chat_id INTEGER PRIMARY KEY,
-                        interval_minutes INTEGER NOT NULL DEFAULT 10
+                        interval_minutes INTEGER NOT NULL DEFAULT 120
                     )
                     """
                 )
@@ -217,7 +217,7 @@ class ToyStore:
             finally:
                 conn.close()
 
-    async def get_interval(self, chat_id: int, default: int = 10) -> int:
+    async def get_interval(self, chat_id: int, default: int = 120) -> int:
         return await asyncio.to_thread(self._get_interval_sync, chat_id, default)
 
     def _get_interval_sync(self, chat_id: int, default: int) -> int:

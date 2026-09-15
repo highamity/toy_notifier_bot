@@ -74,7 +74,7 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(items[0].is_available)
 
         # Interval settings
-        self.assertEqual(await self.store.get_interval(chat_id), 10)
+        self.assertEqual(await self.store.get_interval(chat_id), 120)
         await self.store.set_interval(chat_id, 3)
         self.assertEqual(await self.store.get_interval(chat_id), 3)
 
@@ -102,11 +102,11 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
             age_group="6개월 이상",
             pickup_method="방문대여가능",
         )
-        msg = _format_toy_details(info, 10)
+        msg = _format_toy_details(info, 120)
         self.assertIn("아가보행기1", msg)
         self.assertIn("JR02269", msg)
         self.assertIn("대여중 (2026-09-29 반납예정)", msg)
-        self.assertIn("10분마다 확인", msg)
+        self.assertIn("2시간마다 확인", msg)
 
     async def test_bot_commands(self):
         """Test bot command handlers using mock updates."""
