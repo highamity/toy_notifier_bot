@@ -24,10 +24,18 @@ try:
 except ImportError:
     pass
 
-from telegram import Update
+from telegram import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    Update,
+)
 from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -52,6 +60,19 @@ MIN_INTERVAL_MINUTES = 1
 MAX_INTERVAL_MINUTES = 1440
 
 RESERVATION_URL = "https://www.jnccic.or.kr/main/main.php?categoryid=04&menuid=01&groupid=02"
+
+MAIN_KEYBOARD = ReplyKeyboardMarkup(
+    [
+        [
+            KeyboardButton("!상태"),
+            KeyboardButton("!주기"),
+            KeyboardButton("!삭제"),
+            KeyboardButton("!도움말"),
+        ]
+    ],
+    resize_keyboard=True,
+    is_persistent=True,
+)
 
 
 def _format_interval(minutes: int) -> str:
@@ -101,7 +122,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• <code>/도움말</code> : 사용법 다시 보기\n\n"
         "💡 <i>명령어는 <code>!추가</code>, <code>!검색</code>, <code>!목록</code> 형태로도 사용 가능합니다.</i>"
     )
-    await msg.reply_text(text, parse_mode=ParseMode.HTML)
+    await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=MAIN_KEYBOARD)
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -269,13 +290,30 @@ async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         parts = raw_text.split()
         if len(parts) >= 2:
             args = parts[1:]
-        else:
+
+    if not args:
+        toys = await STORE.get_toys_for_chat(chat.id)
+        if not toys:
             await msg.reply_text(
-                "사용법: <code>/삭제 &lt;고유번호&gt;</code>\n"
-                "예시: <code>/삭제 JR02269</code>",
+                "🗑 현재 등록된 감시 물품이 없습니다.",
                 parse_mode=ParseMode.HTML,
+                reply_markup=MAIN_KEYBOARD,
             )
             return
+
+        buttons = []
+        for t in toys:
+            label = f"{t.name} ({t.toy_id})"
+            buttons.append(
+                [InlineKeyboardButton(f"🗑 {label[:30]}", callback_data=f"del_toy:{t.toy_id}")]
+            )
+        buttons.append([InlineKeyboardButton("❌ 취소", callback_data="del_toy_cancel")])
+        await msg.reply_text(
+            "🗑 <b>삭제할 물품을 선택하세요:</b>",
+            reply_markup=InlineKeyboardMarkup(buttons),
+            parse_mode=ParseMode.HTML,
+        )
+        return
 
     toy_id = args[0].strip().upper()
     success = await STORE.remove_toy(chat.id, toy_id)
@@ -283,12 +321,43 @@ async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await msg.reply_text(
             f"🗑 <code>{toy_id}</code> 물품이 감시 목록에서 삭제되었습니다.",
             parse_mode=ParseMode.HTML,
+            reply_markup=MAIN_KEYBOARD,
         )
     else:
         await msg.reply_text(
             f"⚠️ <code>{toy_id}</code>는 현재 감시 목록에 등록되어 있지 않습니다.",
             parse_mode=ParseMode.HTML,
+            reply_markup=MAIN_KEYBOARD,
         )
+
+
+async def handle_toy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.message:
+        return
+
+    data = query.data or ""
+    if data == "del_toy_cancel":
+        await query.answer("삭제를 취소했습니다.")
+        await query.edit_message_text("❌ 삭제가 취소되었습니다.")
+        return
+
+    if data.startswith("del_toy:"):
+        toy_id = data.split(":", 1)[1]
+        chat_id = query.message.chat_id
+        toys = await STORE.get_toys_for_chat(chat_id)
+        toy_name = next((t.name for t in toys if t.toy_id == toy_id), toy_id)
+
+        success = await STORE.remove_toy(chat_id, toy_id)
+        if success:
+            await query.answer(f"{toy_name} 삭제 완료")
+            await query.edit_message_text(
+                f"🗑 <b>{toy_name}</b> (<code>{toy_id}</code>) 물품이 감시 목록에서 삭제되었습니다.",
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            await query.answer("이미 삭제된 물품입니다.", show_alert=True)
+            await query.edit_message_text(f"⚠️ <code>{toy_id}</code> 물품을 찾을 수 없습니다.")
 
 
 async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -320,7 +389,12 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
 
     lines.append(f"\n🔗 <a href='{RESERVATION_URL}'>장난감도서관 예약 페이지</a>")
-    await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+    await msg.reply_text(
+        "\n".join(lines),
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+        reply_markup=MAIN_KEYBOARD,
+    )
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -358,7 +432,12 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             )
 
     lines.append(f"\n🔗 <a href='{RESERVATION_URL}'>예약 페이지 열기</a>")
-    await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+    await msg.reply_text(
+        "\n".join(lines),
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+        reply_markup=MAIN_KEYBOARD,
+    )
 
 
 async def cmd_interval(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -381,6 +460,7 @@ async def cmd_interval(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             f"주기를 변경하려면 <code>/주기 &lt;분&gt;</code> 형태로 입력하세요.\n"
             f"예시: <code>/주기 120</code> (2시간), <code>/주기 60</code> (1시간)",
             parse_mode=ParseMode.HTML,
+            reply_markup=MAIN_KEYBOARD,
         )
         return
 
@@ -393,6 +473,7 @@ async def cmd_interval(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             f"⚠️ 주기는 {MIN_INTERVAL_MINUTES}분에서 {MAX_INTERVAL_MINUTES}분 사이의 정수로 입력해주세요.\n"
             "예시: <code>/주기 120</code> (2시간), <code>/주기 60</code> (1시간)",
             parse_mode=ParseMode.HTML,
+            reply_markup=MAIN_KEYBOARD,
         )
         return
 
@@ -400,6 +481,7 @@ async def cmd_interval(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await msg.reply_text(
         f"✅ 감시 주기가 <b>{_format_interval(minutes)}</b>({minutes}분)으로 변경되었습니다.",
         parse_mode=ParseMode.HTML,
+        reply_markup=MAIN_KEYBOARD,
     )
 
 
@@ -509,7 +591,20 @@ async def monitor_worker(application: Application) -> None:
 
 
 async def post_init(application: Application) -> None:
-    """Initialize background tasks after application is built."""
+    """Initialize background tasks and bot commands after application is built."""
+    commands = [
+        BotCommand("start", "도움말 및 하단 버튼 활성화"),
+        BotCommand("status", "실시간 대여 상태 조회"),
+        BotCommand("list", "감시 중인 물품 목록"),
+        BotCommand("search", "장난감 검색"),
+        BotCommand("interval", "감시 주기 확인 및 변경"),
+        BotCommand("del", "물품 삭제"),
+    ]
+    try:
+        await application.bot.set_my_commands(commands)
+    except Exception:
+        logger.exception("Could not set bot commands")
+
     loop = asyncio.get_running_loop()
     application.bot_data["monitor_task"] = loop.create_task(monitor_worker(application))
 
@@ -548,6 +643,7 @@ def main() -> None:
     app.add_handler(CommandHandler(["list"], cmd_list))
     app.add_handler(CommandHandler(["status", "check"], cmd_status))
     app.add_handler(CommandHandler(["interval"], cmd_interval))
+    app.add_handler(CallbackQueryHandler(handle_toy_callback))
 
     # Support Korean commands with '/' or '!' prefix (e.g. /추가, !추가, /목록, !목록, /상태, !상태 등)
     app.add_handler(
