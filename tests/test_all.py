@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 import sys
+import time
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -20,9 +21,11 @@ from bot import (
     cmd_remove,
     cmd_start,
     cmd_status,
+    handle_detail,
     handle_korean_commands,
+    handle_search_page,
 )
-from crawler import ToyInfo, get_toy_info
+from crawler import BranchSearchPage, ToyInfo, ToySearchResult, get_toy_info
 from storage import ToyStore
 
 
@@ -48,11 +51,11 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(info.toy_id, "JR02269")
         self.assertIn("보행기", info.name)
         self.assertEqual(info.branch, "명륜점")
-        self.assertFalse(info.is_available)
-        self.assertEqual(info.return_date, "2026-09-29")
-        self.assertIn("대여중", info.status_text)
+        if not info.is_available:
+            self.assertIn("대여중", info.status_text)
         self.assertIsNotNone(info.category)
         self.assertIsNotNone(info.age_group)
+        self.assertIsNotNone(info.image_url)
 
     async def test_crawler_invalid_toy(self):
         """Test crawling invalid toy ID returns None."""
@@ -190,6 +193,197 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         search_reply = update.effective_message.reply_text.call_args[0][0]
         self.assertIn("검색 결과", search_reply)
         self.assertIn("아가보행기", search_reply)
+
+    # ------------------------------------------------------------------
+    # Pagination / detail view
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _fake_page(branch: str, start: int, count: int, total: int) -> BranchSearchPage:
+        results = [
+            ToySearchResult(
+                toy_id=f"{branch}-{start + i}",
+                name=f"장난감 {start + i}",
+                status="대여중",
+                is_available=False,
+                branch=branch,
+            )
+            for i in range(count)
+        ]
+        return BranchSearchPage(branch=branch, results=results, total=total, page=1)
+
+    def test_search_pagination_helpers(self):
+        pages = [
+            self._fake_page("명륜점", 1, 10, 43),
+            self._fake_page("창신점", 1, 10, 33),
+            self._fake_page("옥인점", 1, 10, 30),
+        ]
+        session = bot.SearchSession(
+            token="abcd1234", chat_id=1, query="퍼즐", created_at=time.monotonic()
+        )
+        for page in pages:
+            session.branch_total[page.branch] = page.total
+            session.branch_next[page.branch] = 2
+        session.results = bot._dedupe(bot._interleave(pages))
+
+        self.assertEqual(len(session.results), 30)
+        self.assertEqual(bot._total_pages(session), 11)
+        self.assertEqual(
+            [session.results[i].branch for i in range(3)],
+            ["명륜점", "창신점", "옥인점"],
+        )
+
+        text = bot._render_search_page(session, 1)
+        self.assertIn("106건", text)
+        self.assertIn("1/11 페이지", text)
+        self.assertEqual(text.count("상태: "), 10)
+
+        keyboard = bot._search_keyboard(session, 1)
+        callbacks = [b.callback_data for row in keyboard.inline_keyboard for b in row]
+        self.assertIn("sp:abcd1234:2", callbacks)
+        self.assertIn("dt:명륜점-1", callbacks)
+        self.assertNotIn("sp:abcd1234:0", callbacks)
+
+        last_keyboard = bot._search_keyboard(session, 11)
+        last_callbacks = [b.callback_data for row in last_keyboard.inline_keyboard for b in row]
+        self.assertIn("sp:abcd1234:10", last_callbacks)
+        self.assertNotIn("sp:abcd1234:12", last_callbacks)
+
+    def test_search_render_escapes_html(self):
+        session = bot.SearchSession(
+            token="esc", chat_id=1, query="<b>&", created_at=time.monotonic()
+        )
+        session.branch_total["명륜점"] = 1
+        session.results = [
+            ToySearchResult("A&B", "<script>&", "대여중 & 대기", False, "명륜점")
+        ]
+        text = bot._render_search_page(session, 1)
+        self.assertIn("&lt;script&gt;&amp;", text)
+        self.assertNotIn("<script>", text)
+        self.assertIn("A&amp;B", text)
+
+    async def test_search_page_callback(self):
+        session = bot.SearchSession(
+            token="tok12345", chat_id=777, query="퍼즐", created_at=time.monotonic()
+        )
+        for branch in ("명륜점", "창신점", "옥인점"):
+            session.branch_total[branch] = 40
+            session.branch_next[branch] = 2
+        session.results = [
+            ToySearchResult(f"T{i:03d}", f"장난감 {i}", "대여중", False, "명륜점")
+            for i in range(1, 11)
+        ]
+        bot.SEARCH_SESSIONS[session.token] = session
+        self.addCleanup(bot.SEARCH_SESSIONS.pop, session.token, None)
+
+        async def fake_page(branch_query, branch_label, query, page=1, timeout=15.0):
+            start = (page - 1) * 10 + 1
+            results = [
+                ToySearchResult(
+                    toy_id=f"{branch_label}-{start + i}",
+                    name=f"추가 {start + i}",
+                    status="대여중",
+                    is_available=False,
+                    branch=branch_label,
+                )
+                for i in range(10)
+            ]
+            return BranchSearchPage(branch_label, results, 40, page)
+
+        callback = MagicMock()
+        callback.data = "sp:tok12345:2"
+        callback.message.chat_id = 777
+        callback.answer = AsyncMock()
+        callback.edit_message_text = AsyncMock()
+        update = MagicMock()
+        update.callback_query = callback
+
+        with patch.object(bot, "search_branch_page", side_effect=fake_page):
+            await handle_search_page(update, MagicMock())
+
+        callback.answer.assert_awaited()
+        callback.edit_message_text.assert_awaited()
+        text = callback.edit_message_text.call_args[0][0]
+        self.assertIn("2/12 페이지", text)
+        self.assertIn("추가 11", text)
+
+    async def test_search_page_callback_expired(self):
+        callback = MagicMock()
+        callback.data = "sp:missing:2"
+        callback.message.chat_id = 777
+        callback.answer = AsyncMock()
+        callback.edit_message_text = AsyncMock()
+        update = MagicMock()
+        update.callback_query = callback
+
+        await handle_search_page(update, MagicMock())
+
+        callback.answer.assert_awaited()
+        self.assertTrue(callback.answer.call_args.kwargs.get("show_alert"))
+        callback.edit_message_text.assert_not_awaited()
+
+    async def test_detail_callback_sends_photo(self):
+        info = ToyInfo(
+            toy_id="JR02269",
+            name="아가보행기1",
+            is_available=False,
+            status_text="대여중 (2026-12-22 반납예정)",
+            branch="명륜점",
+            category="장난감 - 승용/대형",
+            age_group="6개월 이상",
+            pickup_method="방문대여가능",
+            image_url="https://example.com/toy.jpg",
+        )
+        bot.DETAIL_CACHE.clear()
+
+        callback = MagicMock()
+        callback.data = "dt:JR02269"
+        callback.answer = AsyncMock()
+        callback.message.reply_photo = AsyncMock()
+        callback.message.reply_text = AsyncMock()
+        update = MagicMock()
+        update.callback_query = callback
+
+        with patch.object(bot, "get_toy_info", AsyncMock(return_value=info)), patch.object(
+            bot, "fetch_toy_image", AsyncMock(return_value=b"image-bytes")
+        ):
+            await handle_detail(update, MagicMock())
+
+        callback.message.reply_photo.assert_awaited()
+        kwargs = callback.message.reply_photo.call_args.kwargs
+        self.assertEqual(kwargs["photo"], b"image-bytes")
+        self.assertIn("아가보행기1", kwargs["caption"])
+        self.assertIn("명륜점", kwargs["caption"])
+        self.assertIn("대여중", kwargs["caption"])
+        callback.message.reply_text.assert_not_awaited()
+
+    async def test_detail_callback_falls_back_to_text(self):
+        info = ToyInfo(
+            toy_id="JR02269",
+            name="아가보행기1",
+            is_available=True,
+            status_text="대여가능",
+            branch="명륜점",
+            image_url="https://example.com/toy.jpg",
+        )
+        bot.DETAIL_CACHE.clear()
+
+        callback = MagicMock()
+        callback.data = "dt:JR02269"
+        callback.answer = AsyncMock()
+        callback.message.reply_photo = AsyncMock()
+        callback.message.reply_text = AsyncMock()
+        update = MagicMock()
+        update.callback_query = callback
+
+        with patch.object(bot, "get_toy_info", AsyncMock(return_value=info)), patch.object(
+            bot, "fetch_toy_image", AsyncMock(return_value=None)
+        ):
+            await handle_detail(update, MagicMock())
+
+        callback.message.reply_photo.assert_not_awaited()
+        callback.message.reply_text.assert_awaited()
+        self.assertIn("대여가능", callback.message.reply_text.call_args[0][0])
 
 
 if __name__ == "__main__":

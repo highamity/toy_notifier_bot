@@ -26,6 +26,18 @@ BRANCH_LIST = [
     ("옥인동", "옥인점"),
 ]
 
+# The site returns 10 items per page for every branch.
+PAGE_SIZE = 10
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+
+
+def _ssl_context() -> ssl.SSLContext:
+    """TLS context used for the (legacy) library site."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
 
 @dataclass
 class ToyInfo:
@@ -39,6 +51,7 @@ class ToyInfo:
     age_group: Optional[str] = None
     info: Optional[str] = None
     pickup_method: Optional[str] = None
+    image_url: Optional[str] = None
 
 
 @dataclass
@@ -50,15 +63,27 @@ class ToySearchResult:
     branch: Optional[str] = None
 
 
+@dataclass
+class BranchSearchPage:
+    """One page (10 items) of search results for a single branch."""
+
+    branch: str
+    results: list[ToySearchResult]
+    total: int
+    page: int
+
+    @property
+    def has_next(self) -> bool:
+        return self.page * PAGE_SIZE < self.total
+
+
 def _fetch_toy_sync(toy_id: str, timeout: float = 15.0) -> Optional[ToyInfo]:
     """Synchronous fetch and parse of a toy's detail page by its unique ID."""
     clean_id = toy_id.strip().upper()
     if not clean_id:
         return None
 
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    ctx = _ssl_context()
 
     payload = {
         "no": clean_id,
@@ -137,6 +162,14 @@ def _fetch_toy_sync(toy_id: str, timeout: float = 15.0) -> Optional[ToyInfo]:
     else:
         status_text = "확인 불가"
 
+    # Main product image is the first upload/product image in the detail page.
+    m_img = re.search(
+        r"<img[^>]+src=['\"]([^'\"]*upload/product[^'\"]*)['\"]",
+        html,
+        re.IGNORECASE,
+    )
+    image_url = urllib.parse.urljoin(SEARCH_URL, m_img.group(1)) if m_img else None
+
     return ToyInfo(
         toy_id=clean_id,
         name=name,
@@ -147,7 +180,32 @@ def _fetch_toy_sync(toy_id: str, timeout: float = 15.0) -> Optional[ToyInfo]:
         age_group=table_data.get("연령"),
         info=table_data.get("정보"),
         pickup_method=table_data.get("수령방법"),
+        image_url=image_url,
     )
+
+
+def _fetch_image_sync(url: str, timeout: float = 15.0) -> Optional[bytes]:
+    """Download a product image (kept small enough for Telegram photos)."""
+    req = urllib.request.Request(url, headers={"User-Agent": SITE_USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, context=_ssl_context(), timeout=timeout) as resp:
+            content_type = (resp.headers.get("Content-Type") or "").lower()
+            if content_type and not content_type.startswith("image/"):
+                logger.warning("Unexpected content type for %s: %s", url, content_type)
+                return None
+            data = resp.read(MAX_IMAGE_BYTES + 1)
+            if len(data) > MAX_IMAGE_BYTES:
+                logger.warning("Image too large, skipping: %s", url)
+                return None
+            return data or None
+    except Exception as e:
+        logger.error("Failed to fetch image %s: %s", url, e)
+        return None
+
+
+async def fetch_toy_image(url: str, timeout: float = 15.0) -> Optional[bytes]:
+    """Asynchronously download a product image."""
+    return await asyncio.to_thread(_fetch_image_sync, url, timeout)
 
 
 def _check_branch_for_toy_sync(
@@ -158,9 +216,7 @@ def _check_branch_for_toy_sync(
     timeout: float = 10.0,
 ) -> Optional[str]:
     """Check if a specific branch search contains this toy."""
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    ctx = _ssl_context()
 
     payload = {
         "board": "list",
@@ -220,16 +276,16 @@ def _search_branch_sync(
     branch_query: str,
     branch_label: str,
     query: str,
+    page: int = 1,
     timeout: float = 15.0,
-) -> list[ToySearchResult]:
-    """Search toys within a specific branch."""
+) -> BranchSearchPage:
+    """Search one page of toys within a specific branch."""
     clean_query = query.strip()
+    page = max(1, int(page))
     if not clean_query:
-        return []
+        return BranchSearchPage(branch=branch_label, results=[], total=0, page=page)
 
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    ctx = _ssl_context()
 
     payload = {
         "board": "list",
@@ -240,7 +296,7 @@ def _search_branch_sync(
         "boardtable": "alim",
         "boardtype": "product",
         "sch_st": "1",
-        "page": "1",
+        "page": str(page),
         "sch_location": branch_query,
         "sch_nm": clean_query,
     }
@@ -258,13 +314,13 @@ def _search_branch_sync(
         with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
             html = resp.read().decode("utf-8", errors="replace")
     except Exception as e:
-        logger.error("Failed to search toys in %s with query %s: %s", branch_label, clean_query, e)
-        return []
+        logger.error("Failed to search toys in %s with query %s (page %d): %s", branch_label, clean_query, page, e)
+        return BranchSearchPage(branch=branch_label, results=[], total=0, page=page)
 
     lists = re.findall(r'<dl class="toySR_list">(.*?)</dl>', html, re.DOTALL)
     results: list[ToySearchResult] = []
     for item in lists:
-        m_view = re.search(r"boardView\('([^']+)'\)", item)
+        m_view = re.search(r"boardView\(\s*['\"]([^'\"]+)['\"]\s*\)", item)
         if not m_view:
             continue
         toy_id = m_view.group(1).strip()
@@ -285,18 +341,43 @@ def _search_branch_sync(
             status=status_text or ("대여가능" if is_available else "대여중"),
             is_available=is_available,
         ))
-    return results
+
+    # "2934 개" next to the branch selector holds the total for this search.
+    m_total = re.search(r'id=["\']program_num["\'][^>]*>\s*([\d,]+)', html)
+    total = int(m_total.group(1).replace(",", "")) if m_total else len(results)
+
+    return BranchSearchPage(branch=branch_label, results=results, total=total, page=page)
+
+
+async def search_branch_page(
+    branch_query: str,
+    branch_label: str,
+    query: str,
+    page: int = 1,
+    timeout: float = 15.0,
+) -> BranchSearchPage:
+    """Asynchronously fetch one page of results for a single branch."""
+    return await asyncio.to_thread(
+        _search_branch_sync, branch_query, branch_label, query, page, timeout
+    )
+
+
+async def search_toys_page(
+    query: str, page: int = 1, timeout: float = 15.0
+) -> list[BranchSearchPage]:
+    """Asynchronously search one page of toys across all branches."""
+    tasks = [
+        asyncio.to_thread(_search_branch_sync, b_q, b_l, query, page, timeout)
+        for b_q, b_l in BRANCH_LIST
+    ]
+    return list(await asyncio.gather(*tasks))
 
 
 async def search_toys(query: str, timeout: float = 15.0) -> list[ToySearchResult]:
     """Asynchronously search toys across all branches (명륜점, 창신점, 옥인점)."""
-    tasks = [
-        asyncio.to_thread(_search_branch_sync, b_q, b_l, query, timeout)
-        for b_q, b_l in BRANCH_LIST
-    ]
-    results = await asyncio.gather(*tasks)
+    pages = await search_toys_page(query, 1, timeout)
     combined: list[ToySearchResult] = []
-    for r in results:
-        combined.extend(r)
+    for page in pages:
+        combined.extend(page.results)
     return combined
 

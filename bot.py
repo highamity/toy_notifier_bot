@@ -11,12 +11,16 @@ Features:
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 from datetime import datetime
+import html
 import logging
 import os
 from pathlib import Path
 import re
+import secrets
 import sys
+import time
 
 try:
     from dotenv import load_dotenv
@@ -42,7 +46,17 @@ from telegram.ext import (
     filters,
 )
 
-from crawler import ToyInfo, ToySearchResult, get_toy_info, search_toys
+from crawler import (
+    BRANCH_LIST,
+    PAGE_SIZE,
+    ToyInfo,
+    ToySearchResult,
+    fetch_toy_image,
+    get_toy_info,
+    search_branch_page,
+    search_toys,
+    search_toys_page,
+)
 from storage import ToyStore
 
 logging.basicConfig(
@@ -89,20 +103,247 @@ def _format_toy_details(info: ToyInfo, interval_minutes: int) -> str:
     status_emoji = "🟢" if info.is_available else "🔴"
     lines = [
         "📦 <b>물품 정보</b>",
-        f"• <b>물품명</b>: {info.name}",
-        f"• <b>고유번호</b>: <code>{info.toy_id}</code>",
+        f"• <b>물품명</b>: {html.escape(info.name)}",
+        f"• <b>고유번호</b>: <code>{html.escape(info.toy_id)}</code>",
     ]
     if info.branch:
-        lines.append(f"• <b>지점</b>: 🏠 <b>{info.branch}</b>")
+        lines.append(f"• <b>지점</b>: 🏠 <b>{html.escape(info.branch)}</b>")
     if info.category:
-        lines.append(f"• <b>분류</b>: {info.category}")
+        lines.append(f"• <b>분류</b>: {html.escape(info.category)}")
     if info.age_group:
-        lines.append(f"• <b>연령</b>: {info.age_group}")
+        lines.append(f"• <b>연령</b>: {html.escape(info.age_group)}")
     if info.pickup_method:
-        lines.append(f"• <b>수령방법</b>: {info.pickup_method}")
-    lines.append(f"• <b>현재상태</b>: {status_emoji} <b>{info.status_text}</b>")
+        lines.append(f"• <b>수령방법</b>: {html.escape(info.pickup_method)}")
+    lines.append(f"• <b>현재상태</b>: {status_emoji} <b>{html.escape(info.status_text)}</b>")
     lines.append(f"• <b>감시주기</b>: {_format_interval(interval_minutes)}마다 확인")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Search sessions (pagination) and detail cache
+# ---------------------------------------------------------------------------
+
+SEARCH_PAGE_SIZE = PAGE_SIZE
+SEARCH_SESSION_TTL_SECONDS = 600
+MAX_SEARCH_SESSIONS_PER_CHAT = 20
+DETAIL_CACHE_TTL_SECONDS = 1800
+MAX_DETAIL_CACHE = 50
+MAX_CACHED_IMAGE_BYTES = 1024 * 1024
+
+
+@dataclass
+class SearchSession:
+    """In-memory state for one /검색 result list."""
+
+    token: str
+    chat_id: int
+    query: str
+    created_at: float
+    results: list[ToySearchResult] = field(default_factory=list)
+    branch_next: dict[str, int] = field(default_factory=dict)
+    branch_total: dict[str, int] = field(default_factory=dict)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+SEARCH_SESSIONS: dict[str, SearchSession] = {}
+DETAIL_CACHE: dict[str, tuple[float, ToyInfo, bytes | None]] = {}
+
+
+def _purge_search_sessions() -> None:
+    now = time.monotonic()
+    for token, session in list(SEARCH_SESSIONS.items()):
+        if now - session.created_at > SEARCH_SESSION_TTL_SECONDS:
+            SEARCH_SESSIONS.pop(token, None)
+
+
+def _register_search_session(session: SearchSession) -> None:
+    _purge_search_sessions()
+    SEARCH_SESSIONS[session.token] = session
+
+    same_chat = [t for t, s in SEARCH_SESSIONS.items() if s.chat_id == session.chat_id]
+    if len(same_chat) > MAX_SEARCH_SESSIONS_PER_CHAT:
+        same_chat.sort(key=lambda t: SEARCH_SESSIONS[t].created_at)
+        for token in same_chat[: len(same_chat) - MAX_SEARCH_SESSIONS_PER_CHAT]:
+            SEARCH_SESSIONS.pop(token, None)
+
+
+def _interleave(pages: list) -> list[ToySearchResult]:
+    """Round-robin merge so a page is not filled with a single branch."""
+    combined: list[ToySearchResult] = []
+    longest = max((len(p.results) for p in pages), default=0)
+    for index in range(longest):
+        for page in pages:
+            if index < len(page.results):
+                combined.append(page.results[index])
+    return combined
+
+
+def _dedupe(results: list[ToySearchResult]) -> list[ToySearchResult]:
+    seen: set[str] = set()
+    unique: list[ToySearchResult] = []
+    for result in results:
+        if result.toy_id in seen:
+            continue
+        seen.add(result.toy_id)
+        unique.append(result)
+    return unique
+
+
+def _all_branch_pages_fetched(session: SearchSession) -> bool:
+    return not any(_branch_has_more(session, label) for _, label in BRANCH_LIST)
+
+
+def _total_results(session: SearchSession) -> int:
+    # The site total counts duplicate rows that shift between pages, so once every
+    # page is cached prefer the number of unique items we actually hold.
+    if _all_branch_pages_fetched(session):
+        return len(session.results)
+    return sum(session.branch_total.values())
+
+
+def _total_pages(session: SearchSession) -> int:
+    total = _total_results(session)
+    return max(1, (total + SEARCH_PAGE_SIZE - 1) // SEARCH_PAGE_SIZE)
+
+
+def _branch_has_more(session: SearchSession, branch_label: str) -> bool:
+    next_page = session.branch_next.get(branch_label, 1)
+    return (next_page - 1) * PAGE_SIZE < session.branch_total.get(branch_label, 0)
+
+
+async def _ensure_results(session: SearchSession, needed: int) -> None:
+    """Fetch further site pages until ``needed`` results are cached."""
+    rounds = 0
+    while len(session.results) < needed and rounds < 30:
+        rounds += 1
+        pending = [
+            (branch_query, branch_label, session.branch_next.get(branch_label, 1))
+            for branch_query, branch_label in BRANCH_LIST
+            if _branch_has_more(session, branch_label)
+        ]
+        if not pending:
+            return
+
+        fetched = await asyncio.gather(
+            *[
+                search_branch_page(branch_query, branch_label, session.query, page=page)
+                for branch_query, branch_label, page in pending
+            ]
+        )
+
+        order = {label: index for index, (_, label) in enumerate(BRANCH_LIST)}
+        fetched.sort(key=lambda p: order.get(p.branch, len(order)))
+        block = _interleave(fetched)
+
+        seen = {result.toy_id for result in session.results}
+        added = 0
+        for result in block:
+            if result.toy_id in seen:
+                continue
+            seen.add(result.toy_id)
+            session.results.append(result)
+            added += 1
+
+        for _, branch_label, page in pending:
+            session.branch_next[branch_label] = page + 1
+
+        if added == 0 and not any(_branch_has_more(session, label) for _, label in BRANCH_LIST):
+            return
+
+
+def _render_search_page(session: SearchSession, page: int) -> str:
+    total = _total_results(session)
+    pages = _total_pages(session)
+    start = (page - 1) * SEARCH_PAGE_SIZE
+    chunk = session.results[start : start + SEARCH_PAGE_SIZE]
+
+    lines = [
+        f"🔍 '<b>{html.escape(session.query)}</b>' 검색 결과 <b>{total}건</b>",
+        f"📄 {page}/{pages} 페이지\n",
+    ]
+    if not chunk:
+        lines.append("이 페이지에는 표시할 결과가 없습니다.")
+    for index, result in enumerate(chunk, start=start + 1):
+        status_emoji = "🟢" if result.is_available else "🔴"
+        branch_tag = f" | 🏠 <b>{html.escape(result.branch)}</b>" if result.branch else ""
+        lines.append(
+            f"{index}. <b>{html.escape(result.name)}</b> (<code>{html.escape(result.toy_id)}</code>){branch_tag}\n"
+            f"   상태: {status_emoji} {html.escape(result.status)}\n"
+            f"   👉 <code>/추가 {html.escape(result.toy_id)}</code>"
+        )
+
+    lines.append("\n💡 아래 <b>📄 번호</b> 버튼을 누르면 사진과 상세 정보를 볼 수 있습니다.")
+    return "\n".join(lines)
+
+
+def _search_keyboard(session: SearchSession, page: int) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    start = (page - 1) * SEARCH_PAGE_SIZE
+    chunk = session.results[start : start + SEARCH_PAGE_SIZE]
+
+    for offset, result in enumerate(chunk):
+        index = start + offset + 1
+        label = result.name if len(result.name) <= 18 else result.name[:17] + "…"
+        rows.append([
+            InlineKeyboardButton(f"📄 {index}. {label}", callback_data=f"dt:{result.toy_id}")
+        ])
+
+    nav: list[InlineKeyboardButton] = []
+    if page > 1:
+        nav.append(InlineKeyboardButton("◀ 이전", callback_data=f"sp:{session.token}:{page - 1}"))
+    if page < _total_pages(session):
+        nav.append(InlineKeyboardButton("다음 ▶", callback_data=f"sp:{session.token}:{page + 1}"))
+    if nav:
+        rows.append(nav)
+
+    rows.append([InlineKeyboardButton("🔗 예약 페이지", url=RESERVATION_URL)])
+    return InlineKeyboardMarkup(rows)
+
+
+def _format_detail_caption(info: ToyInfo) -> str:
+    status_emoji = "🟢" if info.is_available else "🔴"
+    lines = [f"📦 <b>{html.escape(info.name)}</b> (<code>{html.escape(info.toy_id)}</code>)"]
+    if info.branch:
+        lines.append(f"🏠 <b>{html.escape(info.branch)}</b>")
+    if info.category:
+        lines.append(f"• 분류: {html.escape(info.category)}")
+    if info.age_group:
+        lines.append(f"• 연령: {html.escape(info.age_group)}")
+    if info.pickup_method:
+        lines.append(f"• 수령방법: {html.escape(info.pickup_method)}")
+    if info.info:
+        lines.append(f"• 정보: {html.escape(info.info)}")
+    lines.append(f"• 현재상태: {status_emoji} <b>{html.escape(info.status_text)}</b>")
+
+    # Telegram captions are limited to 1024 characters; drop whole lines only.
+    caption = ""
+    for line in lines:
+        candidate = f"{caption}\n{line}" if caption else line
+        if len(candidate) > 1000:
+            break
+        caption = candidate
+    return caption or lines[0][:1000]
+
+
+async def _get_toy_detail(toy_id: str) -> tuple[ToyInfo | None, bytes | None]:
+    now = time.monotonic()
+    cached = DETAIL_CACHE.get(toy_id)
+    if cached and now - cached[0] < DETAIL_CACHE_TTL_SECONDS:
+        return cached[1], cached[2]
+
+    info = await get_toy_info(toy_id)
+    image: bytes | None = None
+    if info and info.image_url:
+        image = await fetch_toy_image(info.image_url)
+
+    if info:
+        # Keep memory bounded on the NAS: only cache reasonably small images.
+        cached_image = image if image and len(image) <= MAX_CACHED_IMAGE_BYTES else None
+        DETAIL_CACHE[toy_id] = (now, info, cached_image)
+        if len(DETAIL_CACHE) > MAX_DETAIL_CACHE:
+            oldest = min(DETAIL_CACHE.items(), key=lambda item: item[1][0])[0]
+            DETAIL_CACHE.pop(oldest, None)
+    return info, image
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -152,7 +393,7 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
 
     query = " ".join(args).strip()
-    await msg.reply_text(f"🔍 '<code>{query}</code>' 정보를 확인 중입니다...", parse_mode=ParseMode.HTML)
+    await msg.reply_text(f"🔍 '<code>{html.escape(query)}</code>' 정보를 확인 중입니다...", parse_mode=ParseMode.HTML)
 
     # 1. Check if direct toy ID lookup works (e.g. JR02269)
     info = await get_toy_info(query)
@@ -162,7 +403,7 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         results = await search_toys(query)
         if not results:
             await msg.reply_text(
-                f"❌ '<b>{query}</b>'에 해당하는 물품 또는 고유번호를 찾을 수 없습니다.\n"
+                f"❌ '<b>{html.escape(query)}</b>'에 해당하는 물품 또는 고유번호를 찾을 수 없습니다.\n"
                 "물품명이나 고유번호(예: <code>JR02269</code>)를 다시 확인해주세요.",
                 parse_mode=ParseMode.HTML,
             )
@@ -181,16 +422,16 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         else:
             # Multiple results found - list them so user can pick
             lines = [
-                f"🔍 '<b>{query}</b>' 검색 결과 <b>{len(results)}건</b>이 발견되었습니다.\n"
+                f"🔍 '<b>{html.escape(query)}</b>' 검색 결과 <b>{len(results)}건</b>이 발견되었습니다.\n"
                 "아래 목록에서 등록을 원하는 물품의 명령어를 눌러주세요:\n"
             ]
             for i, r in enumerate(results[:10], start=1):
                 status_emoji = "🟢" if r.is_available else "🔴"
-                branch_tag = f" | 🏠 <b>{r.branch}</b>" if r.branch else ""
+                branch_tag = f" | 🏠 <b>{html.escape(r.branch)}</b>" if r.branch else ""
                 lines.append(
-                    f"{i}. <b>{r.name}</b> (<code>{r.toy_id}</code>){branch_tag}\n"
-                    f"   상태: {status_emoji} {r.status}\n"
-                    f"   👉 <code>/추가 {r.toy_id}</code>\n"
+                    f"{i}. <b>{html.escape(r.name)}</b> (<code>{html.escape(r.toy_id)}</code>){branch_tag}\n"
+                    f"   상태: {status_emoji} {html.escape(r.status)}\n"
+                    f"   👉 <code>/추가 {html.escape(r.toy_id)}</code>\n"
                 )
             if len(results) > 10:
                 lines.append(f"<i>(총 {len(results)}건 중 상위 10건 표시. 더 정확한 물품명을 입력하시면 바로 등록됩니다)</i>\n")
@@ -230,9 +471,10 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Search toys by keyword and show list with /추가 commands."""
+    """Search toys by keyword and show a paginated result list."""
     msg = update.effective_message
-    if not msg:
+    chat = update.effective_chat
+    if not msg or not chat:
         return
 
     args = context.args or []
@@ -250,32 +492,129 @@ async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             return
 
     query = " ".join(args).strip()
-    await msg.reply_text(f"🔍 '<b>{query}</b>' 장난감을 검색 중입니다...", parse_mode=ParseMode.HTML)
+    await msg.reply_text(
+        f"🔍 '<b>{html.escape(query)}</b>' 장난감을 검색 중입니다...",
+        parse_mode=ParseMode.HTML,
+    )
 
-    results = await search_toys(query)
-    if not results:
+    pages = await search_toys_page(query)
+    total = sum(page.total for page in pages)
+    session = SearchSession(
+        token=secrets.token_hex(4),
+        chat_id=chat.id,
+        query=query,
+        created_at=time.monotonic(),
+    )
+    for page in pages:
+        session.branch_total[page.branch] = page.total
+        session.branch_next[page.branch] = 2
+    session.results = _dedupe(_interleave(pages))
+
+    if total == 0 and not session.results:
         await msg.reply_text(
-            f"❌ '<b>{query}</b>' 검색 결과가 없습니다.\n다른 단어로 다시 검색해보세요.",
+            f"❌ '<b>{html.escape(query)}</b>' 검색 결과가 없습니다.\n다른 단어로 다시 검색해보세요.",
             parse_mode=ParseMode.HTML,
         )
         return
 
-    lines = [
-        f"🔍 '<b>{query}</b>' 검색 결과 <b>{len(results)}건</b>\n"
-        "감시를 원하는 물품의 명령어를 누르면 등록됩니다:\n"
-    ]
-    for i, r in enumerate(results[:10], start=1):
-        status_emoji = "🟢" if r.is_available else "🔴"
-        branch_tag = f" | 🏠 <b>{r.branch}</b>" if r.branch else ""
-        lines.append(
-            f"{i}. <b>{r.name}</b> (<code>{r.toy_id}</code>){branch_tag}\n"
-            f"   상태: {status_emoji} {r.status}\n"
-            f"   👉 <code>/추가 {r.toy_id}</code>\n"
+    await _ensure_results(session, SEARCH_PAGE_SIZE)
+    _register_search_session(session)
+
+    await msg.reply_text(
+        _render_search_page(session, 1),
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+        reply_markup=_search_keyboard(session, 1),
+    )
+
+
+async def handle_search_page(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Move to another page of a /검색 result list."""
+    query = update.callback_query
+    if not query or not query.message:
+        return
+
+    data = query.data or ""
+    try:
+        _, token, page_text = data.split(":", 2)
+        page = int(page_text)
+    except ValueError:
+        await query.answer()
+        return
+
+    _purge_search_sessions()
+    session = SEARCH_SESSIONS.get(token)
+    if not session or session.chat_id != query.message.chat_id:
+        await query.answer(
+            "검색 결과가 만료되었습니다. /검색을 다시 실행해주세요.",
+            show_alert=True,
         )
-    if len(results) > 10:
-        lines.append(f"<i>(총 {len(results)}건 중 상위 10건 표시)</i>\n")
-    lines.append(f"🔗 <a href='{RESERVATION_URL}'>장난감도서관 바로가기</a>")
-    await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+        return
+
+    await query.answer()
+
+    async with session.lock:
+        page = max(1, min(page, 1000))
+        await _ensure_results(session, page * SEARCH_PAGE_SIZE)
+        pages = _total_pages(session)
+        page = max(1, min(page, pages))
+        try:
+            await query.edit_message_text(
+                _render_search_page(session, page),
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=_search_keyboard(session, page),
+            )
+        except Exception as e:
+            # Tapping the same page twice raises "Message is not modified".
+            if "not modified" not in str(e).lower():
+                logger.warning("Failed to edit search page: %s", e)
+
+
+async def handle_detail(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Show a toy's photo and details when a 📄 button is tapped."""
+    query = update.callback_query
+    if not query or not query.message:
+        return
+
+    data = query.data or ""
+    toy_id = data.split(":", 1)[1].strip().upper() if ":" in data else ""
+    if not toy_id:
+        await query.answer()
+        return
+
+    await query.answer("상세 정보를 불러오는 중입니다...")
+
+    info, image = await _get_toy_detail(toy_id)
+    if not info:
+        await query.message.reply_text(
+            "❌ 물품 상세 정보를 불러오지 못했습니다. 잠시 후 다시 시도해주세요."
+        )
+        return
+
+    caption = _format_detail_caption(info)
+    keyboard = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🔗 예약 페이지", url=RESERVATION_URL)]]
+    )
+
+    if image:
+        try:
+            await query.message.reply_photo(
+                photo=image,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+            return
+        except Exception as e:
+            logger.warning("Failed to send photo for %s: %s", toy_id, e)
+
+    await query.message.reply_text(
+        caption,
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+        reply_markup=keyboard,
+    )
 
 
 async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -319,13 +658,13 @@ async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     success = await STORE.remove_toy(chat.id, toy_id)
     if success:
         await msg.reply_text(
-            f"🗑 <code>{toy_id}</code> 물품이 감시 목록에서 삭제되었습니다.",
+            f"🗑 <code>{html.escape(toy_id)}</code> 물품이 감시 목록에서 삭제되었습니다.",
             parse_mode=ParseMode.HTML,
             reply_markup=MAIN_KEYBOARD,
         )
     else:
         await msg.reply_text(
-            f"⚠️ <code>{toy_id}</code>는 현재 감시 목록에 등록되어 있지 않습니다.",
+            f"⚠️ <code>{html.escape(toy_id)}</code>는 현재 감시 목록에 등록되어 있지 않습니다.",
             parse_mode=ParseMode.HTML,
             reply_markup=MAIN_KEYBOARD,
         )
@@ -352,12 +691,12 @@ async def handle_toy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         if success:
             await query.answer(f"{toy_name} 삭제 완료")
             await query.edit_message_text(
-                f"🗑 <b>{toy_name}</b> (<code>{toy_id}</code>) 물품이 감시 목록에서 삭제되었습니다.",
+                f"🗑 <b>{html.escape(toy_name)}</b> (<code>{html.escape(toy_id)}</code>) 물품이 감시 목록에서 삭제되었습니다.",
                 parse_mode=ParseMode.HTML,
             )
         else:
             await query.answer("이미 삭제된 물품입니다.", show_alert=True)
-            await query.edit_message_text(f"⚠️ <code>{toy_id}</code> 물품을 찾을 수 없습니다.")
+            await query.edit_message_text(f"⚠️ <code>{html.escape(toy_id)}</code> 물품을 찾을 수 없습니다.")
 
 
 async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -381,11 +720,11 @@ async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     lines = [f"📋 <b>감시 중인 물품 목록 ({len(toys)}개)</b>", f"⏱ 감시 주기: <b>{_format_interval(interval)}마다</b>\n"]
     for i, t in enumerate(toys, start=1):
         status_emoji = "🟢" if t.is_available else "🔴"
-        branch_str = f" [{t.branch}]" if t.branch else ""
+        branch_str = f" [{html.escape(t.branch)}]" if t.branch else ""
         lines.append(
-            f"{i}. <b>{t.name}</b> (<code>{t.toy_id}</code>){branch_str}\n"
-            f"   상태: {status_emoji} {t.last_status}\n"
-            f"   확인: {t.last_checked_at or '확인중'}"
+            f"{i}. <b>{html.escape(t.name)}</b> (<code>{html.escape(t.toy_id)}</code>){branch_str}\n"
+            f"   상태: {status_emoji} {html.escape(t.last_status)}\n"
+            f"   확인: {html.escape(t.last_checked_at or '확인중')}"
         )
 
     lines.append(f"\n🔗 <a href='{RESERVATION_URL}'>장난감도서관 예약 페이지</a>")
@@ -419,15 +758,15 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         if info:
             await STORE.update_toy_status(chat.id, info.toy_id, info.status_text, info.is_available)
             status_emoji = "🟢" if info.is_available else "🔴"
-            branch_str = f" [{info.branch}]" if info.branch else ""
+            branch_str = f" [{html.escape(info.branch)}]" if info.branch else ""
             lines.append(
-                f"• <b>{info.name}</b> (<code>{info.toy_id}</code>){branch_str}\n"
-                f"  상태: {status_emoji} <b>{info.status_text}</b>"
+                f"• <b>{html.escape(info.name)}</b> (<code>{html.escape(info.toy_id)}</code>){branch_str}\n"
+                f"  상태: {status_emoji} <b>{html.escape(info.status_text)}</b>"
             )
         else:
-            branch_str = f" [{t.branch}]" if t.branch else ""
+            branch_str = f" [{html.escape(t.branch)}]" if t.branch else ""
             lines.append(
-                f"• <b>{t.name}</b> (<code>{t.toy_id}</code>){branch_str}\n"
+                f"• <b>{html.escape(t.name)}</b> (<code>{html.escape(t.toy_id)}</code>){branch_str}\n"
                 f"  상태: ⚠️ 조회 실패"
             )
 
@@ -550,13 +889,13 @@ async def monitor_worker(application: Application) -> None:
                             # Check if became available (was False -> now True)
                             if not toy.is_available and info.is_available:
                                 logger.info("TOY AVAILABLE! Chat: %d, Toy: %s (%s)", chat_id, toy.toy_id, toy.name)
-                                branch_header = f" [{info.branch}]" if info.branch else ""
-                                branch_line = f"• <b>지점</b>: 🏠 <b>{info.branch}</b>\n" if info.branch else ""
+                                branch_header = f" [{html.escape(info.branch)}]" if info.branch else ""
+                                branch_line = f"• <b>지점</b>: 🏠 <b>{html.escape(info.branch)}</b>\n" if info.branch else ""
                                 alert_text = (
                                     f"🎉 <b>[대여 가능 알림!]</b>\n\n"
-                                    f"기다리시던 <b>{info.name}</b> (<code>{info.toy_id}</code>){branch_header}의 대여가 가능해졌습니다!\n\n"
+                                    f"기다리시던 <b>{html.escape(info.name)}</b> (<code>{html.escape(info.toy_id)}</code>){branch_header}의 대여가 가능해졌습니다!\n\n"
                                     f"{branch_line}"
-                                    f"• <b>현재상태</b>: 🟢 <b>{info.status_text}</b>\n"
+                                    f"• <b>현재상태</b>: 🟢 <b>{html.escape(info.status_text)}</b>\n"
                                     f"• 지금 바로 예약 페이지에서 신청하세요!\n\n"
                                     f"🔗 <a href='{RESERVATION_URL}'>장난감 예약 바로가기</a>"
                                 )
@@ -643,6 +982,8 @@ def main() -> None:
     app.add_handler(CommandHandler(["list"], cmd_list))
     app.add_handler(CommandHandler(["status", "check"], cmd_status))
     app.add_handler(CommandHandler(["interval"], cmd_interval))
+    app.add_handler(CallbackQueryHandler(handle_search_page, pattern=r"^sp:"))
+    app.add_handler(CallbackQueryHandler(handle_detail, pattern=r"^dt:"))
     app.add_handler(CallbackQueryHandler(handle_toy_callback))
 
     # Support Korean commands with '/' or '!' prefix (e.g. /추가, !추가, /목록, !목록, /상태, !상태 등)
