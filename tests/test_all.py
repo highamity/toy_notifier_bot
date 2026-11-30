@@ -38,9 +38,12 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         # Patch bot.STORE to use test db
         self._orig_store = bot.STORE
         bot.STORE = self.store
+        self._orig_username = bot.BOT_USERNAME
+        bot.BOT_USERNAME = "test_bot"
 
     async def asyncTearDown(self):
         bot.STORE = self._orig_store
+        bot.BOT_USERNAME = self._orig_username
         if self.test_db.exists():
             self.test_db.unlink()
 
@@ -237,12 +240,14 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         self.assertIn("106건", text)
         self.assertIn("1/11 페이지", text)
         self.assertEqual(text.count("상태: "), 10)
+        self.assertIn('href="https://t.me/test_bot?start=d_abcd1234_', text)
+        self.assertIn("📄 상세</a>", text)
 
         keyboard = bot._search_keyboard(session, 1)
         callbacks = [b.callback_data for row in keyboard.inline_keyboard for b in row]
         self.assertIn("sp:abcd1234:2", callbacks)
-        self.assertIn("dt:명륜점-1", callbacks)
         self.assertNotIn("sp:abcd1234:0", callbacks)
+        self.assertFalse(any(cb and cb.startswith("dt:") for cb in callbacks))
 
         last_keyboard = bot._search_keyboard(session, 11)
         last_callbacks = [b.callback_data for row in last_keyboard.inline_keyboard for b in row]
@@ -384,6 +389,62 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         callback.message.reply_photo.assert_not_awaited()
         callback.message.reply_text.assert_awaited()
         self.assertIn("대여가능", callback.message.reply_text.call_args[0][0])
+
+    async def test_start_deep_link_shows_detail(self):
+        info = ToyInfo(
+            toy_id="JR02269",
+            name="아가보행기1",
+            is_available=False,
+            status_text="대여중",
+            branch="명륜점",
+            image_url="https://example.com/toy.jpg",
+        )
+        bot.DETAIL_CACHE.clear()
+        session = bot.SearchSession(
+            token="deadbeef", chat_id=555, query="보행기", created_at=time.monotonic()
+        )
+        bot.SEARCH_SESSIONS[session.token] = session
+        self.addCleanup(bot.SEARCH_SESSIONS.pop, session.token, None)
+
+        update = MagicMock()
+        update.effective_message.reply_photo = AsyncMock()
+        update.effective_message.reply_text = AsyncMock()
+        context = MagicMock()
+        context.args = ["d_deadbeef_SlIwMjI2OQ"]
+
+        with patch.object(bot, "get_toy_info", AsyncMock(return_value=info)), patch.object(
+            bot, "fetch_toy_image", AsyncMock(return_value=b"image-bytes")
+        ):
+            await cmd_start(update, context)
+
+        update.effective_message.reply_photo.assert_awaited()
+        caption = update.effective_message.reply_photo.call_args.kwargs["caption"]
+        self.assertIn("아가보행기1", caption)
+        self.assertIn("명륜점", caption)
+
+    async def test_start_deep_link_expired(self):
+        update = MagicMock()
+        update.effective_message.reply_text = AsyncMock()
+        context = MagicMock()
+        context.args = ["d_missing_JR02269"]
+
+        await cmd_start(update, context)
+
+        update.effective_message.reply_text.assert_awaited()
+        self.assertIn("만료", update.effective_message.reply_text.call_args[0][0])
+
+    def test_detail_url_requires_username(self):
+        original = bot.BOT_USERNAME
+        try:
+            bot.BOT_USERNAME = ""
+            self.assertIsNone(bot._detail_url("tok", "JR02269"))
+            bot.BOT_USERNAME = "my_bot"
+            self.assertEqual(
+                bot._detail_url("tok", "JR02269"),
+                "https://t.me/my_bot?start=d_tok_SlIwMjI2OQ",
+            )
+        finally:
+            bot.BOT_USERNAME = original
 
 
 if __name__ == "__main__":

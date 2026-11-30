@@ -11,6 +11,7 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import base64
 from dataclasses import dataclass, field
 from datetime import datetime
 import html
@@ -74,6 +75,19 @@ MIN_INTERVAL_MINUTES = 1
 MAX_INTERVAL_MINUTES = 1440
 
 RESERVATION_URL = "https://www.jnccic.or.kr/main/main.php?categoryid=04&menuid=01&groupid=02"
+
+# Bot username is required to build t.me deep links. It is auto-detected in
+# post_init(); BOT_USERNAME can also be supplied through the environment.
+BOT_USERNAME = os.environ.get("BOT_USERNAME", "").strip().lstrip("@")
+
+
+def _set_bot_username(username: str | None) -> None:
+    """Store the bot username used for detail deep links."""
+    global BOT_USERNAME
+    cleaned = (username or "").strip().lstrip("@")
+    if cleaned:
+        BOT_USERNAME = cleaned
+
 
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [
@@ -251,6 +265,27 @@ async def _ensure_results(session: SearchSession, needed: int) -> None:
             return
 
 
+def _encode_deeplink_toy_id(toy_id: str) -> str:
+    """Encode a toy id so the deep-link payload stays URL-safe."""
+    return base64.urlsafe_b64encode(toy_id.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _decode_deeplink_toy_id(encoded: str) -> str:
+    padded = encoded + "=" * (-len(encoded) % 4)
+    try:
+        return base64.urlsafe_b64decode(padded).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return ""
+
+
+def _detail_url(token: str, toy_id: str) -> str | None:
+    """Build a t.me deep link that opens the toy detail in a 1:1 chat."""
+    if not BOT_USERNAME:
+        return None
+    payload = f"d_{token}_{_encode_deeplink_toy_id(toy_id)}"
+    return f"https://t.me/{BOT_USERNAME}?start={payload}"
+
+
 def _render_search_page(session: SearchSession, page: int) -> str:
     total = _total_results(session)
     pages = _total_pages(session)
@@ -265,28 +300,20 @@ def _render_search_page(session: SearchSession, page: int) -> str:
         lines.append("이 페이지에는 표시할 결과가 없습니다.")
     for index, result in enumerate(chunk, start=start + 1):
         status_emoji = "🟢" if result.is_available else "🔴"
-        branch_tag = f" | 🏠 <b>{html.escape(result.branch)}</b>" if result.branch else ""
+        branch_tag = f" · 🏠 <b>{html.escape(result.branch)}</b>" if result.branch else ""
+        detail_url = _detail_url(session.token, result.toy_id)
+        detail_tag = f' · <a href="{html.escape(detail_url)}">📄 상세</a>' if detail_url else ""
         lines.append(
-            f"{index}. <b>{html.escape(result.name)}</b> (<code>{html.escape(result.toy_id)}</code>){branch_tag}\n"
-            f"   상태: {status_emoji} {html.escape(result.status)}\n"
-            f"   👉 <code>/추가 {html.escape(result.toy_id)}</code>"
+            f"{index}. <b>{html.escape(result.name)}</b> (<code>{html.escape(result.toy_id)}</code>){branch_tag}{detail_tag}\n"
+            f"   상태: {status_emoji} {html.escape(result.status)} · 👉 <code>/추가 {html.escape(result.toy_id)}</code>"
         )
 
-    lines.append("\n💡 아래 <b>📄 번호</b> 버튼을 누르면 사진과 상세 정보를 볼 수 있습니다.")
+    lines.append("\n💡 물품명 옆 <b>📄 상세</b> 링크를 누르면 사진과 상세 정보를 볼 수 있습니다.")
     return "\n".join(lines)
 
 
 def _search_keyboard(session: SearchSession, page: int) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
-    start = (page - 1) * SEARCH_PAGE_SIZE
-    chunk = session.results[start : start + SEARCH_PAGE_SIZE]
-
-    for offset, result in enumerate(chunk):
-        index = start + offset + 1
-        label = result.name if len(result.name) <= 18 else result.name[:17] + "…"
-        rows.append([
-            InlineKeyboardButton(f"📄 {index}. {label}", callback_data=f"dt:{result.toy_id}")
-        ])
 
     nav: list[InlineKeyboardButton] = []
     if page > 1:
@@ -346,10 +373,81 @@ async def _get_toy_detail(toy_id: str) -> tuple[ToyInfo | None, bytes | None]:
     return info, image
 
 
+async def _send_toy_detail(message, toy_id: str) -> bool:
+    """Send a toy's photo and details to the given message's chat."""
+    info, image = await _get_toy_detail(toy_id)
+    if not info:
+        await message.reply_text(
+            "❌ 물품 상세 정보를 불러오지 못했습니다. 잠시 후 다시 시도해주세요."
+        )
+        return False
+
+    caption = _format_detail_caption(info)
+    keyboard = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🔗 예약 페이지", url=RESERVATION_URL)]]
+    )
+
+    if image:
+        try:
+            await message.reply_photo(
+                photo=image,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+            return True
+        except Exception as e:
+            logger.warning("Failed to send photo for %s: %s", toy_id, e)
+
+    await message.reply_text(
+        caption,
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+        reply_markup=keyboard,
+    )
+    return True
+
+
+async def _handle_detail_deeplink(update: Update, payload: str) -> bool:
+    """Handle a /start d_<token>_<toy_id> deep link from a search result."""
+    parts = payload.split("_", 2)
+    if len(parts) != 3 or parts[0] != "d":
+        return False
+
+    _, token, encoded_toy_id = parts
+    msg = update.effective_message
+    if not msg:
+        return False
+
+    _purge_search_sessions()
+    if token not in SEARCH_SESSIONS:
+        await msg.reply_text(
+            "⌛ 검색 결과가 만료되었습니다. <code>/검색 &lt;물품명&gt;</code>을 다시 실행해주세요.",
+            parse_mode=ParseMode.HTML,
+        )
+        return True
+
+    toy_id = _decode_deeplink_toy_id(encoded_toy_id).strip().upper()
+    if not toy_id:
+        await msg.reply_text(
+            "❌ 잘못된 상세보기 링크입니다. <code>/검색</code>을 다시 실행해주세요.",
+            parse_mode=ParseMode.HTML,
+        )
+        return True
+
+    await _send_toy_detail(msg, toy_id)
+    return True
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.effective_message
     if not msg:
         return
+
+    payload = (context.args[0] if context.args else "").strip()
+    if payload.startswith("d_") and await _handle_detail_deeplink(update, payload):
+        return
+
     text = (
         "👋 <b>종로구 장난감도서관 대여 감시 봇</b>입니다.\n\n"
         "원하는 장난감의 물품명이나 고유번호를 등록하면 <b>대여가능</b>으로 변경되는 즉시 알림을 드립니다!\n\n"
@@ -572,7 +670,7 @@ async def handle_search_page(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def handle_detail(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Show a toy's photo and details when a 📄 button is tapped."""
+    """Show a toy's photo and details (kept for older search messages)."""
     query = update.callback_query
     if not query or not query.message:
         return
@@ -584,37 +682,7 @@ async def handle_detail(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     await query.answer("상세 정보를 불러오는 중입니다...")
-
-    info, image = await _get_toy_detail(toy_id)
-    if not info:
-        await query.message.reply_text(
-            "❌ 물품 상세 정보를 불러오지 못했습니다. 잠시 후 다시 시도해주세요."
-        )
-        return
-
-    caption = _format_detail_caption(info)
-    keyboard = InlineKeyboardMarkup(
-        [[InlineKeyboardButton("🔗 예약 페이지", url=RESERVATION_URL)]]
-    )
-
-    if image:
-        try:
-            await query.message.reply_photo(
-                photo=image,
-                caption=caption,
-                parse_mode=ParseMode.HTML,
-                reply_markup=keyboard,
-            )
-            return
-        except Exception as e:
-            logger.warning("Failed to send photo for %s: %s", toy_id, e)
-
-    await query.message.reply_text(
-        caption,
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
-        reply_markup=keyboard,
-    )
+    await _send_toy_detail(query.message, toy_id)
 
 
 async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -943,6 +1011,8 @@ async def post_init(application: Application) -> None:
         await application.bot.set_my_commands(commands)
     except Exception:
         logger.exception("Could not set bot commands")
+
+    _set_bot_username(getattr(application.bot, "username", None))
 
     loop = asyncio.get_running_loop()
     application.bot_data["monitor_task"] = loop.create_task(monitor_worker(application))
