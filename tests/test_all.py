@@ -23,6 +23,7 @@ from bot import (
     cmd_status,
     handle_detail,
     handle_korean_commands,
+    handle_plain_text_search,
     handle_search_page,
 )
 from crawler import BranchSearchPage, ToyInfo, ToySearchResult, get_toy_info
@@ -40,6 +41,7 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         bot.STORE = self.store
         self._orig_username = bot.BOT_USERNAME
         bot.BOT_USERNAME = "test_bot"
+        bot.LAST_AUTO_SEARCH.clear()
 
     async def asyncTearDown(self):
         bot.STORE = self._orig_store
@@ -445,6 +447,112 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
             )
         finally:
             bot.BOT_USERNAME = original
+
+    # ------------------------------------------------------------------
+    # Plain-text auto search (1:1 chats)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _plain_update(text: str, chat_type: str = "private", chat_id: int = 9001):
+        update = MagicMock()
+        update.effective_chat.id = chat_id
+        update.effective_chat.type = chat_type
+        update.effective_message.text = text
+        update.effective_message.reply_text = AsyncMock()
+        update.effective_message.reply_photo = AsyncMock()
+        return update
+
+    async def test_plain_text_search_in_private_chat(self):
+        async def fake_pages(query, page=1, timeout=15.0):
+            return [
+                BranchSearchPage(
+                    "명륜점",
+                    [ToySearchResult("JR09999", "보행기", "대여가능", True, "명륜점")],
+                    1,
+                    1,
+                )
+            ]
+
+        update = self._plain_update("보행기")
+        with patch.object(bot, "search_toys_page", side_effect=fake_pages) as mock_search:
+            await handle_plain_text_search(update, MagicMock())
+
+        mock_search.assert_awaited()
+        texts = [call[0][0] for call in update.effective_message.reply_text.call_args_list]
+        self.assertTrue(any("검색 중" in t for t in texts))
+        self.assertTrue(any("검색 결과" in t for t in texts))
+
+    async def test_plain_text_ignored_in_group(self):
+        update = self._plain_update("보행기", chat_type="group")
+        with patch.object(bot, "search_toys_page", AsyncMock()) as mock_search:
+            await handle_plain_text_search(update, MagicMock())
+
+        mock_search.assert_not_awaited()
+        update.effective_message.reply_text.assert_not_awaited()
+
+    async def test_plain_text_ignores_bang_commands(self):
+        update = self._plain_update("!상태")
+        with patch.object(bot, "search_toys_page", AsyncMock()) as mock_search:
+            await handle_plain_text_search(update, MagicMock())
+
+        mock_search.assert_not_awaited()
+        update.effective_message.reply_text.assert_not_awaited()
+
+    async def test_plain_text_cooldown(self):
+        pages = [
+            BranchSearchPage(
+                "명륜점",
+                [ToySearchResult("JR09999", "보행기", "대여가능", True, "명륜점")],
+                1,
+                1,
+            )
+        ]
+        update = self._plain_update("보행기")
+        with patch.object(
+            bot, "search_toys_page", AsyncMock(return_value=pages)
+        ) as mock_search:
+            await handle_plain_text_search(update, MagicMock())
+            await handle_plain_text_search(update, MagicMock())
+
+        self.assertEqual(mock_search.await_count, 1)
+
+    async def test_plain_text_toy_id_opens_detail(self):
+        info = ToyInfo(
+            toy_id="JR02269",
+            name="아가보행기1",
+            is_available=True,
+            status_text="대여가능",
+            branch="명륜점",
+            image_url="https://example.com/toy.jpg",
+        )
+        bot.DETAIL_CACHE.clear()
+        update = self._plain_update("JR02269")
+
+        with patch.object(bot, "get_toy_info", AsyncMock(return_value=info)), patch.object(
+            bot, "fetch_toy_image", AsyncMock(return_value=b"image-bytes")
+        ), patch.object(bot, "search_toys_page", AsyncMock()) as mock_search:
+            await handle_plain_text_search(update, MagicMock())
+
+        mock_search.assert_not_awaited()
+        update.effective_message.reply_photo.assert_awaited()
+        self.assertIn(
+            "아가보행기1",
+            update.effective_message.reply_photo.call_args.kwargs["caption"],
+        )
+
+    async def test_plain_text_search_no_results(self):
+        empty_pages = [
+            BranchSearchPage("명륜점", [], 0, 1),
+            BranchSearchPage("창신점", [], 0, 1),
+            BranchSearchPage("옥인점", [], 0, 1),
+        ]
+        update = self._plain_update("없는장난감")
+
+        with patch.object(bot, "search_toys_page", AsyncMock(return_value=empty_pages)):
+            await handle_plain_text_search(update, MagicMock())
+
+        texts = [call[0][0] for call in update.effective_message.reply_text.call_args_list]
+        self.assertTrue(any("검색 결과가 없습니다" in t for t in texts))
 
 
 if __name__ == "__main__":

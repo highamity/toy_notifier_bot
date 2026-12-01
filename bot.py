@@ -37,7 +37,7 @@ from telegram import (
     ReplyKeyboardMarkup,
     Update,
 )
-from telegram.constants import ParseMode
+from telegram.constants import ChatType, ParseMode
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -143,6 +143,13 @@ MAX_SEARCH_SESSIONS_PER_CHAT = 20
 DETAIL_CACHE_TTL_SECONDS = 1800
 MAX_DETAIL_CACHE = 50
 MAX_CACHED_IMAGE_BYTES = 1024 * 1024
+
+# Plain-text messages in 1:1 chats are treated as searches, with a short
+# per-chat cooldown so repeated typing does not hammer all three branches.
+AUTO_SEARCH_COOLDOWN_SECONDS = 3.0
+AUTO_SEARCH_MIN_LENGTH = 2
+TOY_ID_PATTERN = re.compile(r"^[A-Za-z]{2,4}\d{3,8}$")
+LAST_AUTO_SEARCH: dict[int, float] = {}
 
 
 @dataclass
@@ -459,7 +466,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• <code>/주기 &lt;분&gt;</code> : 감시 주기 변경 (예: <code>/주기 120</code>, 기본 2시간)\n"
         "• <code>/삭제 &lt;고유번호&gt;</code> : 감시 목록에서 삭제 (예: <code>/삭제 JR02269</code>)\n"
         "• <code>/도움말</code> : 사용법 다시 보기\n\n"
-        "💡 <i>명령어는 <code>!추가</code>, <code>!검색</code>, <code>!목록</code> 형태로도 사용 가능합니다.</i>"
+        "💡 <i>명령어는 <code>!추가</code>, <code>!검색</code>, <code>!목록</code> 형태로도 사용 가능합니다.</i>\n"
+        "💬 <i>1:1 채팅에서는 명령어 없이 물품명만 입력해도 검색됩니다.</i>"
     )
     await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=MAIN_KEYBOARD)
 
@@ -589,7 +597,11 @@ async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             )
             return
 
-    query = " ".join(args).strip()
+    await _run_search(msg, chat, " ".join(args).strip())
+
+
+async def _run_search(msg, chat, query: str) -> None:
+    """Fetch and render the first page of a search for the given chat."""
     await msg.reply_text(
         f"🔍 '<b>{html.escape(query)}</b>' 장난감을 검색 중입니다...",
         parse_mode=ParseMode.HTML,
@@ -624,6 +636,38 @@ async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         disable_web_page_preview=True,
         reply_markup=_search_keyboard(session, 1),
     )
+
+
+async def handle_plain_text_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Treat plain text in a 1:1 chat as a toy search."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or not chat or chat.type != ChatType.PRIVATE:
+        return
+
+    text = (msg.text or "").strip()
+    if len(text) < AUTO_SEARCH_MIN_LENGTH or text[0] in "/!":
+        return
+
+    now = time.monotonic()
+    if now - LAST_AUTO_SEARCH.get(chat.id, 0.0) < AUTO_SEARCH_COOLDOWN_SECONDS:
+        return
+    LAST_AUTO_SEARCH[chat.id] = now
+    if len(LAST_AUTO_SEARCH) > 500:
+        cutoff = now - 3600
+        for chat_id, seen in list(LAST_AUTO_SEARCH.items()):
+            if seen < cutoff:
+                LAST_AUTO_SEARCH.pop(chat_id, None)
+
+    # A bare toy ID (e.g. JR02269) opens the detail card directly.
+    if TOY_ID_PATTERN.match(text):
+        toy_id = text.upper()
+        info, _ = await _get_toy_detail(toy_id)
+        if info:
+            await _send_toy_detail(msg, toy_id)
+            return
+
+    await _run_search(msg, chat, text)
 
 
 async def handle_search_page(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1061,6 +1105,14 @@ def main() -> None:
         MessageHandler(
             filters.TEXT & filters.Regex(r"^[/!][가-힣]"),
             handle_korean_commands,
+        )
+    )
+
+    # In 1:1 chats, any other plain text is treated as a search.
+    app.add_handler(
+        MessageHandler(
+            filters.TEXT & filters.ChatType.PRIVATE & ~filters.Regex(r"^[/!]"),
+            handle_plain_text_search,
         )
     )
 
