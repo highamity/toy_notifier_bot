@@ -54,39 +54,56 @@
 
 ---
 
-## QNAP TS-251 NAS에서 실행 (Docker)
+## QNAP TS-251 NAS 배포 (Docker)
 
-기존 `gifticon_archive_bot`, `telegram_notice_bot`과 동일한 방식으로 배포합니다.
+GitHub `main`에 push한 뒤 로컬에서 명령 한 번으로 NAS에 배포합니다. NAS에서는 **변경 감지 → 이미지 재빌드 → 컨테이너 교체**까지 자동으로 수행합니다.
 
-```bash
-cd toy_notifier_bot
-
-# 1. 이미지 빌드
-docker build -t toy-notifier-bot .
-
-# 2. 컨테이너 실행
-docker run -d --name toy-notifier-bot \
-  --restart unless-stopped \
-  -e TELEGRAM_BOT_TOKEN="YOUR_BOT_TOKEN_HERE" \
-  -e CHECK_INTERVAL_MINUTES=120 \
-  -v /share/Container/toy_bot_data:/data \
-  toy-notifier-bot
-```
-
-### 컨테이너 업데이트 시
+### 최초 준비 (NAS에서 1회)
 
 ```bash
-cd toy_notifier_bot
-docker build -t toy-notifier-bot .
-docker stop toy-notifier-bot
-docker rm toy-notifier-bot
-docker run -d --name toy-notifier-bot \
-  --restart unless-stopped \
-  -e TELEGRAM_BOT_TOKEN="YOUR_BOT_TOKEN_HERE" \
-  -e CHECK_INTERVAL_MINUTES=120 \
-  -v /share/Container/toy_bot_data:/data \
-  toy-notifier-bot
+# 저장소가 없으면 clone (이미 있으면 생략)
+git clone https://github.com/highamity/toy_notifier_bot.git ~/toy_notifier_bot
+cd ~/toy_notifier_bot
+
+# 비밀값은 .env 에만 저장 (저장소에 커밋 금지)
+printf 'TELEGRAM_BOT_TOKEN=%s\nCHECK_INTERVAL_MINUTES=10\n' 'YOUR_BOT_TOKEN_HERE' > .env
+chmod 600 .env
 ```
+
+DB는 호스트의 `/share/Container/toy_bot_data` 볼륨에 보존됩니다.
+
+### 배포 (로컬 Windows)
+
+```powershell
+# 변경이 있을 때만 배포
+.\scripts\deploy.ps1
+
+# 같은 커밋이어도 강제 재빌드/재시작 (.env 변경 반영 등)
+.\scripts\deploy.ps1 -Force
+```
+
+배포 스크립트는 `git ls-remote`로 원격 커밋을 먼저 비교하므로, 변경이 없으면 네트워크 조회 1회로 끝납니다. 코드가 바뀐 경우에만 이미지를 다시 빌드하고 기존 컨테이너를 같은 이름/볼륨으로 교체합니다. NAS 저장소에 로컬 수정이 있으면 `ff-only` 병합이 실패하고 **기존 컨테이너는 계속 동작**합니다. 배포 로그는 NAS 저장소의 `deploy.log`에 남습니다.
+
+### 자동 배포 (선택)
+
+QNAP 제어판 → 시스템 → **작업 스케줄러** → 작업 생성 → 예약된 작업 → 사용자 정의 스크립트:
+
+```sh
+/bin/sh /share/homes/highlucky/toy_notifier_bot/scripts/nas_deploy.sh
+```
+
+10~30분 간격을 권장합니다. 변경이 없으면 `git ls-remote` 1회로 종료되어 NAS 부담이 거의 없습니다.
+
+### 수동 배포 (참고)
+
+```bash
+ssh nas
+cd ~/toy_notifier_bot
+sh scripts/nas_deploy.sh                # 변경이 있을 때만
+FORCE=1 sh scripts/nas_deploy.sh        # 강제 재배포
+```
+
+환경 변수는 `.env`(권한 600)에서 읽습니다. `TELEGRAM_BOT_TOKEN`, `CHECK_INTERVAL_MINUTES`, `BOT_USERNAME`(선택), `TOY_DB_PATH`(기본 `/data/toys.db`) 등을 이 파일에서 관리하세요.
 
 ---
 
