@@ -16,7 +16,12 @@ if (-not (Test-Path -LiteralPath $script)) {
 }
 
 $full = (Resolve-Path -LiteralPath $script).Path
-$remote = if ($Force) { "FORCE=1 sh -s" } else { "sh -s" }
+# stdin으로 넘기면 $0이 스크립트 경로가 아니므로 저장소 위치를 명시한다.
+$remote = if ($Force) {
+    'REPO_DIR=$HOME/toy_notifier_bot FORCE=1 sh -s'
+} else {
+    'REPO_DIR=$HOME/toy_notifier_bot sh -s'
+}
 $inner = 'type "{0}" | ssh {1} {2}' -f $full, $Target, $remote
 
 & cmd.exe /c $inner

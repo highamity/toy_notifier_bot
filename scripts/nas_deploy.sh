@@ -8,7 +8,15 @@
 set -eu
 
 # ---- 프로젝트 설정 ----------------------------------------------------------
-REPO_DIR=${REPO_DIR:-$(cd "$(dirname "$0")/.." && pwd)}
+# 스크립트 경로 기준 저장소 루트. stdin(`sh -s`) 실행이면 REPO_DIR을 넘겨주세요.
+if [ -z "${REPO_DIR:-}" ]; then
+    SCRIPT_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd) || SCRIPT_DIR=""
+    if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/../Dockerfile" ]; then
+        REPO_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
+    else
+        REPO_DIR=$(pwd)
+    fi
+fi
 BRANCH=${BRANCH:-main}
 
 IMAGE=${IMAGE:-toy-notifier-bot}
