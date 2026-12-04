@@ -7,3 +7,7 @@ __pycache__/
 .pytest_cache/
 deploy.log
 .deploy.lock
+
+# NAS-only helper scripts that may embed secrets
+dockerRebuild.sh
+dockerStart.sh

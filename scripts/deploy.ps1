@@ -1,4 +1,4 @@
-# 로컬(Windows)에서 NAS 배포 스크립트를 실행한다.
+﻿# 로컬(Windows)에서 NAS 배포 스크립트를 실행한다.
 # PowerShell 인용 문제를 피하려고 파일을 ssh의 stdin으로 넘긴다.
 #
 # 사용 예:
