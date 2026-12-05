@@ -464,7 +464,7 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         return update
 
     async def test_plain_text_search_in_private_chat(self):
-        async def fake_pages(query, page=1, timeout=15.0):
+        async def fake_pages(query, page=1, timeout=15.0, branches=None):
             return [
                 BranchSearchPage(
                     "명륜점",
@@ -802,6 +802,311 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn((chat_id, "JR02269"), processed)
         self.assertEqual(len(await self.store.get_borrowed_toys(chat_id)), 1)
         application.bot.send_message.assert_not_awaited()
+
+    # ------------------------------------------------------------------
+    # Branch filters
+    # ------------------------------------------------------------------
+
+    def test_parse_branch_filter(self):
+        self.assertEqual(
+            bot._extract_branch_filter(["보행기", "@전체"], True),
+            (["보행기"], None, True),
+        )
+        self.assertEqual(
+            bot._extract_branch_filter(["명륜", "보행기"], True),
+            (["보행기"], "명륜점", True),
+        )
+        # Bare branch names are only accepted when explicitly allowed.
+        self.assertEqual(
+            bot._extract_branch_filter(["명륜", "보행기"], False),
+            (["명륜", "보행기"], None, False),
+        )
+        self.assertEqual(
+            bot._extract_branch_filter(["보행기", "@창신"], False),
+            (["보행기"], "창신점", True),
+        )
+        self.assertEqual(
+            bot._extract_branch_filter(["@없는곳", "보행기"], True),
+            (["@없는곳", "보행기"], None, False),
+        )
+
+    async def test_branch_storage(self):
+        chat_id = 1234
+        self.assertIsNone(await self.store.get_default_branch(chat_id))
+
+        await self.store.set_default_branch(chat_id, "명륜점", default_interval=10)
+        self.assertEqual(await self.store.get_default_branch(chat_id), "명륜점")
+        self.assertEqual(await self.store.get_interval(chat_id), 10)
+
+        # Changing the interval must not reset the default branch.
+        await self.store.set_interval(chat_id, 30)
+        self.assertEqual(await self.store.get_default_branch(chat_id), "명륜점")
+
+        # Resetting to all branches must not reset the interval.
+        await self.store.set_default_branch(chat_id, None, default_interval=10)
+        self.assertIsNone(await self.store.get_default_branch(chat_id))
+        self.assertEqual(await self.store.get_interval(chat_id), 30)
+
+    async def test_branch_command(self):
+        chat_id = 2222
+        update = MagicMock()
+        update.effective_chat.id = chat_id
+        update.effective_message.reply_text = AsyncMock()
+        context = MagicMock()
+        context.args = []
+
+        update.effective_message.text = "/지점 명륜"
+        await handle_korean_commands(update, context)
+        self.assertEqual(await self.store.get_default_branch(chat_id), "명륜점")
+        self.assertIn("명륜점", update.effective_message.reply_text.call_args[0][0])
+
+        update.effective_message.text = "/지점"
+        await handle_korean_commands(update, context)
+        self.assertIn("현재 기본 지점", update.effective_message.reply_text.call_args[0][0])
+
+        update.effective_message.text = "/지점 화성"
+        await handle_korean_commands(update, context)
+        self.assertIn("확인할 수 없습니다", update.effective_message.reply_text.call_args[0][0])
+
+        update.effective_message.text = "/지점 전체"
+        await handle_korean_commands(update, context)
+        self.assertIsNone(await self.store.get_default_branch(chat_id))
+
+    async def test_search_uses_default_branch(self):
+        chat_id = 3333
+        await self.store.set_default_branch(chat_id, "명륜점", default_interval=120)
+        update = self._plain_update("보행기", chat_id=chat_id)
+        pages = [
+            BranchSearchPage(
+                "명륜점",
+                [ToySearchResult("JR1", "보행기", "대여중", False, "명륜점")],
+                1,
+                1,
+            )
+        ]
+
+        with patch.object(
+            bot, "search_toys_page", AsyncMock(return_value=pages)
+        ) as mock_search:
+            await handle_plain_text_search(update, MagicMock())
+
+        self.assertEqual(
+            mock_search.call_args.kwargs["branches"], [("명륜동", "명륜점")]
+        )
+        texts = [c[0][0] for c in update.effective_message.reply_text.call_args_list]
+        self.assertTrue(any("명륜점" in t and "검색 결과" in t for t in texts))
+
+    async def test_search_all_override(self):
+        chat_id = 4444
+        await self.store.set_default_branch(chat_id, "명륜점", default_interval=120)
+        update = self._plain_update("보행기 @전체", chat_id=chat_id)
+        pages = [
+            BranchSearchPage(
+                "창신점",
+                [ToySearchResult("JR2", "보행기", "대여중", False, "창신점")],
+                1,
+                1,
+            )
+        ]
+
+        with patch.object(
+            bot, "search_toys_page", AsyncMock(return_value=pages)
+        ) as mock_search:
+            await handle_plain_text_search(update, MagicMock())
+
+        self.assertIsNone(mock_search.call_args.kwargs["branches"])
+        texts = [c[0][0] for c in update.effective_message.reply_text.call_args_list]
+        self.assertTrue(any("전체 지점" in t for t in texts))
+
+    async def test_search_branch_switch_callback(self):
+        await self.store.set_default_branch(555, "명륜점", default_interval=120)
+        session = bot.SearchSession(
+            token="sw1",
+            chat_id=555,
+            query="보행기",
+            created_at=time.monotonic(),
+            branch_filter="명륜점",
+            default_branch="명륜점",
+        )
+        bot.SEARCH_SESSIONS[session.token] = session
+        self.addCleanup(bot.SEARCH_SESSIONS.pop, session.token, None)
+
+        pages = [
+            BranchSearchPage(
+                "창신점",
+                [ToySearchResult("JR3", "보행기", "대여중", False, "창신점")],
+                1,
+                1,
+            )
+        ]
+        callback = MagicMock()
+        callback.data = "sb:sw1:all"
+        callback.message.chat_id = 555
+        callback.answer = AsyncMock()
+        callback.edit_message_text = AsyncMock()
+        update = MagicMock()
+        update.callback_query = callback
+
+        with patch.object(bot, "search_toys_page", AsyncMock(return_value=pages)):
+            await bot.handle_search_branch_switch(update, MagicMock())
+
+        self.assertIsNone(session.branch_filter)
+        text = callback.edit_message_text.call_args[0][0]
+        self.assertIn("전체 지점", text)
+
+    async def test_add_prefers_default_branch(self):
+        chat_id = 6666
+        await self.store.set_default_branch(chat_id, "명륜점", default_interval=120)
+        info = ToyInfo(
+            toy_id="JR1",
+            name="보행기",
+            branch="명륜점",
+            is_available=False,
+            status_text="대여중",
+        )
+        update = MagicMock()
+        update.effective_chat.id = chat_id
+        update.effective_message.text = "/추가 보행기"
+        update.effective_message.reply_text = AsyncMock()
+        context = MagicMock()
+        context.args = []
+
+        async def fake_info(toy_id):
+            return info if toy_id == "JR1" else None
+
+        with patch.object(bot, "get_toy_info", side_effect=fake_info), patch.object(
+            bot,
+            "search_toys",
+            AsyncMock(
+                return_value=[
+                    ToySearchResult("JR1", "보행기", "대여중", False, "명륜점")
+                ]
+            ),
+        ) as mock_search:
+            await handle_korean_commands(update, context)
+
+        self.assertEqual(
+            mock_search.call_args.kwargs["branches"], [("명륜동", "명륜점")]
+        )
+        toys = await self.store.get_toys_for_chat(chat_id)
+        self.assertEqual(len(toys), 1)
+        self.assertEqual(toys[0].toy_id, "JR1")
+
+    async def test_add_falls_back_to_all_branches(self):
+        chat_id = 7777
+        await self.store.set_default_branch(chat_id, "명륜점", default_interval=120)
+        info = ToyInfo(
+            toy_id="JR2",
+            name="보행기",
+            branch="창신점",
+            is_available=False,
+            status_text="대여중",
+        )
+        update = MagicMock()
+        update.effective_chat.id = chat_id
+        update.effective_message.text = "/추가 보행기"
+        update.effective_message.reply_text = AsyncMock()
+        context = MagicMock()
+        context.args = []
+
+        async def fake_info(toy_id):
+            return info if toy_id == "JR2" else None
+
+        async def fake_search(query, timeout=15.0, branches=None):
+            if branches:
+                return []
+            return [ToySearchResult("JR2", "보행기", "대여중", False, "창신점")]
+
+        with patch.object(bot, "get_toy_info", side_effect=fake_info), patch.object(
+            bot, "search_toys", side_effect=fake_search
+        ) as mock_search:
+            await handle_korean_commands(update, context)
+
+        self.assertEqual(mock_search.await_count, 2)
+        self.assertIsNone(mock_search.call_args.kwargs.get("branches"))
+        texts = [c[0][0] for c in update.effective_message.reply_text.call_args_list]
+        self.assertTrue(any("전체 지점에서 찾았습니다" in t for t in texts))
+        toys = await self.store.get_toys_for_chat(chat_id)
+        self.assertEqual(toys[0].toy_id, "JR2")
+
+    async def test_borrow_prefers_default_branch(self):
+        chat_id = 8888
+        await self.store.set_default_branch(chat_id, "명륜점", default_interval=120)
+        info = ToyInfo(
+            toy_id="JR4",
+            name="보행기",
+            branch="명륜점",
+            is_available=False,
+            status_text="대여중 (2026-09-29 반납예정)",
+            return_date="2026-09-29",
+        )
+        update = MagicMock()
+        update.effective_chat.id = chat_id
+        update.effective_message.text = "/빌림 보행기"
+        update.effective_message.reply_text = AsyncMock()
+        context = MagicMock()
+        context.args = []
+
+        async def fake_info(toy_id):
+            return info if toy_id == "JR4" else None
+
+        with patch.object(bot, "get_toy_info", side_effect=fake_info), patch.object(
+            bot,
+            "search_toys",
+            AsyncMock(
+                return_value=[
+                    ToySearchResult("JR4", "보행기", "대여중", False, "명륜점")
+                ]
+            ),
+        ) as mock_search:
+            await handle_korean_commands(update, context)
+
+        self.assertEqual(
+            mock_search.call_args.kwargs["branches"], [("명륜동", "명륜점")]
+        )
+        toys = await self.store.get_borrowed_toys(chat_id)
+        self.assertEqual(len(toys), 1)
+        self.assertEqual(toys[0].due_date, "2026-09-29")
+        self.assertFalse(toys[0].due_manual)
+
+    async def test_borrow_all_override_with_date(self):
+        chat_id = 9999
+        await self.store.set_default_branch(chat_id, "명륜점", default_interval=120)
+        info = ToyInfo(
+            toy_id="JR5",
+            name="보행기",
+            branch="창신점",
+            is_available=False,
+            status_text="대여중",
+            return_date=None,
+        )
+        update = MagicMock()
+        update.effective_chat.id = chat_id
+        update.effective_message.text = "/빌림 보행기 @전체 2026-09-29"
+        update.effective_message.reply_text = AsyncMock()
+        context = MagicMock()
+        context.args = []
+
+        async def fake_info(toy_id):
+            return info if toy_id == "JR5" else None
+
+        with patch.object(bot, "get_toy_info", side_effect=fake_info), patch.object(
+            bot,
+            "search_toys",
+            AsyncMock(
+                return_value=[
+                    ToySearchResult("JR5", "보행기", "대여중", False, "창신점")
+                ]
+            ),
+        ) as mock_search:
+            await handle_korean_commands(update, context)
+
+        self.assertIsNone(mock_search.call_args.kwargs["branches"])
+        toys = await self.store.get_borrowed_toys(chat_id)
+        self.assertEqual(len(toys), 1)
+        self.assertEqual(toys[0].toy_id, "JR5")
+        self.assertEqual(toys[0].due_date, "2026-09-29")
+        self.assertTrue(toys[0].due_manual)
 
 
 if __name__ == "__main__":

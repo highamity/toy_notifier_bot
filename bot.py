@@ -80,6 +80,23 @@ DUE_CHECK_INTERVAL_SECONDS = 300
 DUE_REMINDER_STAGES = {7: "d7", 3: "d3", 1: "d1", 0: "d0"}
 WEEKDAYS_KO = "월화수목금토일"
 
+# Branch aliases accepted by /지점 and the one-off @branch search syntax.
+BRANCH_ALIASES: dict[str, str | None] = {
+    "명륜": "명륜점",
+    "명륜점": "명륜점",
+    "명륜동": "명륜점",
+    "창신": "창신점",
+    "창신점": "창신점",
+    "창신동": "창신점",
+    "옥인": "옥인점",
+    "옥인점": "옥인점",
+    "옥인동": "옥인점",
+    "전체": None,
+    "전체지점": None,
+    "모두": None,
+    "all": None,
+}
+
 RESERVATION_URL = "https://www.jnccic.or.kr/main/main.php?categoryid=04&menuid=01&groupid=02"
 
 # Bot username is required to build t.me deep links. It is auto-detected in
@@ -106,6 +123,7 @@ MAIN_KEYBOARD = ReplyKeyboardMarkup(
         [
             KeyboardButton("!빌림"),
             KeyboardButton("!빌린목록"),
+            KeyboardButton("!지점"),
         ],
     ],
     resize_keyboard=True,
@@ -120,6 +138,62 @@ def _format_interval(minutes: int) -> str:
     elif minutes >= 60:
         return f"{minutes // 60}시간 {minutes % 60}분"
     return f"{minutes}분"
+
+
+def _parse_branch_name(token: str) -> tuple[bool, str | None]:
+    """Parse a branch alias. Returns ``(recognized, branch)``.
+
+    ``branch`` is None for the "all branches" aliases.
+    """
+    key = (token or "").strip().lstrip("@").lower()
+    if key in BRANCH_ALIASES:
+        return True, BRANCH_ALIASES[key]
+    return False, None
+
+
+def _extract_branch_filter(
+    args: list[str], allow_bare_leading: bool = False
+) -> tuple[list[str], str | None, bool]:
+    """Strip recognized branch tokens from command arguments.
+
+    ``@명륜``/``@전체`` work anywhere. A bare branch name is only treated as a
+    filter when it is the first token and ``allow_bare_leading`` is true, so a
+    toy name that happens to contain a branch word is not misread.
+
+    Returns ``(remaining_args, branch, explicit)`` where ``branch`` is None for
+    "all branches" and ``explicit`` tells whether the user asked for an override.
+    """
+    remaining: list[str] = []
+    branch: str | None = None
+    explicit = False
+    for index, token in enumerate(args):
+        is_at = token.strip().startswith("@")
+        if is_at or (allow_bare_leading and index == 0):
+            recognized, value = _parse_branch_name(token)
+            if recognized:
+                branch = value
+                explicit = True
+                continue
+        remaining.append(token)
+    return remaining, branch, explicit
+
+
+def _branches_for(branch: str | None) -> list[tuple[str, str]] | None:
+    """Return crawler branch pairs for a filter, or None for all branches."""
+    if not branch:
+        return None
+    return [(query, label) for query, label in BRANCH_LIST if label == branch]
+
+
+def _branch_label(branch: str | None) -> str:
+    return branch or "전체 지점"
+
+
+async def _effective_branch(chat_id: int, explicit: bool, branch: str | None) -> str | None:
+    """Resolve the branch filter: explicit command value, else chat default."""
+    if explicit:
+        return branch
+    return await STORE.get_default_branch(chat_id)
 
 
 def _parse_due_date(text: str, today: date | None = None) -> date | None:
@@ -222,13 +296,21 @@ def _format_due_reminder(toy: BorrowedToy, due: date, today: date) -> str:
     return "\n".join(lines)
 
 
-def _format_borrow_caption(info: ToyInfo, due: date | None, today: date, overridden: bool) -> str:
+def _format_borrow_caption(
+    info: ToyInfo,
+    due: date | None,
+    today: date,
+    overridden: bool,
+    note: str | None = None,
+) -> str:
     lines = ["✅ <b>빌린 장난감으로 등록했습니다</b>", ""]
     lines.append(
         f"📦 <b>{html.escape(info.name)}</b> (<code>{html.escape(info.toy_id)}</code>)"
     )
     if info.branch:
         lines.append(f"🏠 <b>{html.escape(info.branch)}</b>")
+    if note:
+        lines.append(f"ℹ️ {html.escape(note)}")
     if due:
         source = "직접 지정" if overridden else "사이트 조회"
         lines.append(
@@ -291,6 +373,8 @@ class SearchSession:
     chat_id: int
     query: str
     created_at: float
+    branch_filter: str | None = None
+    default_branch: str | None = None
     results: list[ToySearchResult] = field(default_factory=list)
     branch_next: dict[str, int] = field(default_factory=dict)
     branch_total: dict[str, int] = field(default_factory=dict)
@@ -341,8 +425,14 @@ def _dedupe(results: list[ToySearchResult]) -> list[ToySearchResult]:
     return unique
 
 
+def _session_branches(session: SearchSession) -> list[tuple[str, str]]:
+    if not session.branch_filter:
+        return list(BRANCH_LIST)
+    return [(query, label) for query, label in BRANCH_LIST if label == session.branch_filter]
+
+
 def _all_branch_pages_fetched(session: SearchSession) -> bool:
-    return not any(_branch_has_more(session, label) for _, label in BRANCH_LIST)
+    return not any(_branch_has_more(session, label) for _, label in _session_branches(session))
 
 
 def _total_results(session: SearchSession) -> int:
@@ -365,12 +455,13 @@ def _branch_has_more(session: SearchSession, branch_label: str) -> bool:
 
 async def _ensure_results(session: SearchSession, needed: int) -> None:
     """Fetch further site pages until ``needed`` results are cached."""
+    selected = _session_branches(session)
     rounds = 0
     while len(session.results) < needed and rounds < 30:
         rounds += 1
         pending = [
             (branch_query, branch_label, session.branch_next.get(branch_label, 1))
-            for branch_query, branch_label in BRANCH_LIST
+            for branch_query, branch_label in selected
             if _branch_has_more(session, branch_label)
         ]
         if not pending:
@@ -383,7 +474,7 @@ async def _ensure_results(session: SearchSession, needed: int) -> None:
             ]
         )
 
-        order = {label: index for index, (_, label) in enumerate(BRANCH_LIST)}
+        order = {label: index for index, (_, label) in enumerate(selected)}
         fetched.sort(key=lambda p: order.get(p.branch, len(order)))
         block = _interleave(fetched)
 
@@ -399,7 +490,9 @@ async def _ensure_results(session: SearchSession, needed: int) -> None:
         for _, branch_label, page in pending:
             session.branch_next[branch_label] = page + 1
 
-        if added == 0 and not any(_branch_has_more(session, label) for _, label in BRANCH_LIST):
+        if added == 0 and not any(
+            _branch_has_more(session, label) for _, label in selected
+        ):
             return
 
 
@@ -430,15 +523,18 @@ def _render_search_page(session: SearchSession, page: int) -> str:
     start = (page - 1) * SEARCH_PAGE_SIZE
     chunk = session.results[start : start + SEARCH_PAGE_SIZE]
 
+    branch_label = _branch_label(session.branch_filter)
     lines = [
-        f"🔍 '<b>{html.escape(session.query)}</b>' 검색 결과 <b>{total}건</b>",
+        f"🔍 '<b>{html.escape(session.query)}</b>' · 🏠 <b>{html.escape(branch_label)}</b> 검색 결과 <b>{total}건</b>",
         f"📄 {page}/{pages} 페이지\n",
     ]
     if not chunk:
         lines.append("이 페이지에는 표시할 결과가 없습니다.")
     for index, result in enumerate(chunk, start=start + 1):
         status_emoji = "🟢" if result.is_available else "🔴"
-        branch_tag = f" · 🏠 <b>{html.escape(result.branch)}</b>" if result.branch else ""
+        branch_tag = ""
+        if session.branch_filter is None and result.branch:
+            branch_tag = f" · 🏠 <b>{html.escape(result.branch)}</b>"
         detail_url = _detail_url(session.token, result.toy_id)
         detail_tag = f' · <a href="{html.escape(detail_url)}">📄 상세</a>' if detail_url else ""
         lines.append(
@@ -460,6 +556,28 @@ def _search_keyboard(session: SearchSession, page: int) -> InlineKeyboardMarkup:
         nav.append(InlineKeyboardButton("다음 ▶", callback_data=f"sp:{session.token}:{page + 1}"))
     if nav:
         rows.append(nav)
+
+    switch: list[InlineKeyboardButton] = []
+    if session.branch_filter:
+        switch.append(
+            InlineKeyboardButton("🌐 전체 지점", callback_data=f"sb:{session.token}:all")
+        )
+        if session.default_branch and session.default_branch != session.branch_filter:
+            switch.append(
+                InlineKeyboardButton(
+                    f"🏠 {session.default_branch}만",
+                    callback_data=f"sb:{session.token}:default",
+                )
+            )
+    elif session.default_branch:
+        switch.append(
+            InlineKeyboardButton(
+                f"🏠 {session.default_branch}만",
+                callback_data=f"sb:{session.token}:default",
+            )
+        )
+    if switch:
+        rows.append(switch)
 
     rows.append([InlineKeyboardButton("🔗 예약 페이지", url=RESERVATION_URL)])
     return InlineKeyboardMarkup(rows)
@@ -591,7 +709,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "원하는 장난감의 물품명이나 고유번호를 등록하면 <b>대여가능</b>으로 변경되는 즉시 알림을 드립니다!\n\n"
         "<b>📌 명령어 안내</b>\n"
         "• <code>/추가 &lt;물품명 또는 고유번호&gt;</code> : 감시할 장난감 추가 (예: <code>/추가 아가보행기1</code> 또는 <code>/추가 JR02269</code>)\n"
-        "• <code>/검색 &lt;물품명&gt;</code> : 도서관 장난감 검색 및 대여 가능 여부 확인 (예: <code>/검색 보행기</code>)\n"
+        "• <code>/검색 [지점] &lt;물품명&gt;</code> : 장난감 검색 (예: <code>/검색 보행기</code>, <code>/검색 명륜 보행기</code>)\n"
+        "• <code>/지점 [명륜|창신|옥인|전체]</code> : 이 채팅방의 기본 지점 설정 (예: <code>/지점 명륜</code>)\n"
         "• <code>/목록</code> : 현재 감시 중인 장난감 목록 조회\n"
         "• <code>/상태</code> : 등록된 장난감 실시간 상태 즉시 확인\n"
         "• <code>/주기 &lt;분&gt;</code> : 감시 주기 변경 (예: <code>/주기 120</code>, 기본 2시간)\n"
@@ -601,6 +720,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• <code>/반납 &lt;고유번호&gt;</code> : 반납 완료 처리 (예: <code>/반납 JR02269</code>)\n"
         "• <code>/도움말</code> : 사용법 다시 보기\n\n"
         "💡 <i>명령어는 <code>!추가</code>, <code>!검색</code>, <code>!목록</code> 형태로도 사용 가능합니다.</i>\n"
+        "🏠 <i>기본 지점이 있어도 그때만 전체에서 찾으려면 <code>@전체</code>를 붙이세요. (예: <code>/검색 보행기 @전체</code>)</i>\n"
         "🔔 <i>빌린 장난감은 D-7, D-3, D-1, D-day, 연체 다음날에 알림을 보내드립니다.</i>\n"
         "💬 <i>1:1 채팅에서는 명령어 없이 물품명만 입력해도 검색됩니다.</i>"
     )
@@ -611,61 +731,96 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await cmd_start(update, context)
 
 
+async def _lookup_toy_candidates(
+    query: str, branch_filter: str | None
+) -> tuple[str | None, list[ToySearchResult], bool]:
+    """Search a toy by name, preferring ``branch_filter`` then all branches.
+
+    Returns ``(target_toy_id, candidates, used_fallback)``. ``target_toy_id`` is
+    None when the user needs to choose from multiple candidates.
+    """
+    results = await search_toys(query, branches=_branches_for(branch_filter))
+    used_fallback = False
+    if not results and branch_filter:
+        results = await search_toys(query)
+        used_fallback = True
+    if not results:
+        return None, [], used_fallback
+
+    norm_query = query.replace(" ", "").lower()
+    exact_matches = [
+        result
+        for result in results
+        if result.name.replace(" ", "").lower() == norm_query
+    ]
+    if len(results) == 1:
+        return results[0].toy_id, results, used_fallback
+    if len(exact_matches) == 1:
+        return exact_matches[0].toy_id, results, used_fallback
+    return None, results, used_fallback
+
+
 async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.effective_message
     chat = update.effective_chat
     if not msg or not chat:
         return
 
-    # Extract argument
-    args = context.args or []
+    args = _extract_command_args(update, context)
+    args, branch_override, explicit = _extract_branch_filter(
+        args, allow_bare_leading=False
+    )
     if not args:
-        raw_text = (msg.text or "").strip()
-        parts = raw_text.split()
-        if len(parts) >= 2:
-            args = parts[1:]
-        else:
-            await msg.reply_text(
-                "사용법: <code>/추가 &lt;물품명 또는 고유번호&gt;</code>\n"
-                "예시 1: <code>/추가 JR02269</code> (고유번호)\n"
-                "예시 2: <code>/추가 아가보행기1</code> (물품명)",
-                parse_mode=ParseMode.HTML,
-            )
-            return
+        await msg.reply_text(
+            "사용법: <code>/추가 &lt;물품명 또는 고유번호&gt;</code>\n"
+            "예시 1: <code>/추가 JR02269</code> (고유번호)\n"
+            "예시 2: <code>/추가 아가보행기1</code> (물품명)\n"
+            "전체 지점에서 찾으려면 <code>/추가 아가보행기1 @전체</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
 
     query = " ".join(args).strip()
-    await msg.reply_text(f"🔍 '<code>{html.escape(query)}</code>' 정보를 확인 중입니다...", parse_mode=ParseMode.HTML)
+    default_branch = await STORE.get_default_branch(chat.id)
+    branch_filter = branch_override if explicit else default_branch
+
+    await msg.reply_text(
+        f"🔍 '<code>{html.escape(query)}</code>' 정보를 확인 중입니다...",
+        parse_mode=ParseMode.HTML,
+    )
 
     # 1. Check if direct toy ID lookup works (e.g. JR02269)
     info = await get_toy_info(query)
+    used_fallback = False
 
     # 2. If not found by direct ID, search by toy name
     if not info:
-        results = await search_toys(query)
+        target_id, results, used_fallback = await _lookup_toy_candidates(
+            query, branch_filter
+        )
         if not results:
+            branch_note = (
+                f" (<b>{html.escape(branch_filter)}</b> 우선 검색)"
+                if branch_filter
+                else ""
+            )
             await msg.reply_text(
-                f"❌ '<b>{html.escape(query)}</b>'에 해당하는 물품 또는 고유번호를 찾을 수 없습니다.\n"
+                f"❌ '<b>{html.escape(query)}</b>'{branch_note}에 해당하는 물품 또는 고유번호를 찾을 수 없습니다.\n"
                 "물품명이나 고유번호(예: <code>JR02269</code>)를 다시 확인해주세요.",
                 parse_mode=ParseMode.HTML,
             )
             return
 
-        norm_query = query.replace(" ", "").lower()
-        exact_matches = [
-            r for r in results if r.name.replace(" ", "").lower() == norm_query
-        ]
-
-        target_id: str | None = None
-        if len(results) == 1:
-            target_id = results[0].toy_id
-        elif len(exact_matches) == 1:
-            target_id = exact_matches[0].toy_id
-        else:
+        if not target_id:
             # Multiple results found - list them so user can pick
             lines = [
-                f"🔍 '<b>{html.escape(query)}</b>' 검색 결과 <b>{len(results)}건</b>이 발견되었습니다.\n"
-                "아래 목록에서 등록을 원하는 물품의 명령어를 눌러주세요:\n"
+                f"🔍 '<b>{html.escape(query)}</b>' 검색 결과 <b>{len(results)}건</b>이 발견되었습니다."
             ]
+            if used_fallback and branch_filter:
+                lines.append(
+                    f"ℹ️ <b>{html.escape(branch_filter)}</b>에는 없어 전체 지점에서 찾았습니다."
+                )
+            lines.append("아래 목록에서 등록을 원하는 물품의 명령어를 눌러주세요:\n")
             for i, r in enumerate(results[:10], start=1):
                 status_emoji = "🟢" if r.is_available else "🔴"
                 branch_tag = f" | 🏠 <b>{html.escape(r.branch)}</b>" if r.branch else ""
@@ -675,9 +830,15 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     f"   👉 <code>/추가 {html.escape(r.toy_id)}</code>\n"
                 )
             if len(results) > 10:
-                lines.append(f"<i>(총 {len(results)}건 중 상위 10건 표시. 더 정확한 물품명을 입력하시면 바로 등록됩니다)</i>\n")
+                lines.append(
+                    f"<i>(총 {len(results)}건 중 상위 10건 표시. 더 정확한 물품명을 입력하시면 바로 등록됩니다)</i>\n"
+                )
             lines.append(f"🔗 <a href='{RESERVATION_URL}'>장난감도서관 예약 페이지</a>")
-            await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+            await msg.reply_text(
+                "\n".join(lines),
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
             return
 
         info = await get_toy_info(target_id)
@@ -700,6 +861,11 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"✅ <b>감시 목록에 정상적으로 등록되었습니다!</b>\n\n"
         f"{detail_text}\n\n"
     )
+    if used_fallback and branch_filter:
+        reply_msg = (
+            f"ℹ️ <b>{html.escape(branch_filter)}</b>에는 없어 전체 지점에서 찾았습니다.\n\n"
+            + reply_msg
+        )
     if info.is_available:
         reply_msg += (
             f"🎉 <b>현재 바로 대여 가능합니다!</b>\n"
@@ -718,37 +884,48 @@ async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not msg or not chat:
         return
 
-    args = context.args or []
-    if not args:
-        raw_text = (msg.text or "").strip()
-        parts = raw_text.split()
-        if len(parts) >= 2:
-            args = parts[1:]
-        else:
-            await msg.reply_text(
-                "사용법: <code>/검색 &lt;물품명&gt;</code>\n"
-                "예시: <code>/검색 보행기</code> 또는 <code>/검색 미끄럼틀</code>",
-                parse_mode=ParseMode.HTML,
-            )
-            return
+    args = _extract_command_args(update, context)
+    args, branch_override, explicit = _extract_branch_filter(
+        args, allow_bare_leading=True
+    )
+    query = " ".join(args).strip()
+    if not query:
+        await msg.reply_text(
+            "사용법: <code>/검색 [지점] &lt;물품명&gt;</code>\n"
+            "예시: <code>/검색 보행기</code>, <code>/검색 명륜 보행기</code>\n"
+            "전체 지점에서 찾으려면 <code>/검색 보행기 @전체</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
 
-    await _run_search(msg, chat, " ".join(args).strip())
+    default_branch = await STORE.get_default_branch(chat.id)
+    branch_filter = branch_override if explicit else default_branch
+    await _run_search(msg, chat, query, branch_filter, default_branch)
 
 
-async def _run_search(msg, chat, query: str) -> None:
+async def _run_search(
+    msg,
+    chat,
+    query: str,
+    branch_filter: str | None = None,
+    default_branch: str | None = None,
+) -> None:
     """Fetch and render the first page of a search for the given chat."""
+    branch_label = _branch_label(branch_filter)
     await msg.reply_text(
-        f"🔍 '<b>{html.escape(query)}</b>' 장난감을 검색 중입니다...",
+        f"🔍 '<b>{html.escape(query)}</b>' · 🏠 <b>{html.escape(branch_label)}</b> 장난감을 검색 중입니다...",
         parse_mode=ParseMode.HTML,
     )
 
-    pages = await search_toys_page(query)
+    pages = await search_toys_page(query, branches=_branches_for(branch_filter))
     total = sum(page.total for page in pages)
     session = SearchSession(
         token=secrets.token_hex(4),
         chat_id=chat.id,
         query=query,
         created_at=time.monotonic(),
+        branch_filter=branch_filter,
+        default_branch=default_branch,
     )
     for page in pages:
         session.branch_total[page.branch] = page.total
@@ -756,8 +933,15 @@ async def _run_search(msg, chat, query: str) -> None:
     session.results = _dedupe(_interleave(pages))
 
     if total == 0 and not session.results:
+        hint = ""
+        if branch_filter:
+            hint = (
+                f"\n💡 <code>/검색 {html.escape(query)} @전체</code>로 "
+                "전체 지점에서 다시 검색해보세요."
+            )
         await msg.reply_text(
-            f"❌ '<b>{html.escape(query)}</b>' 검색 결과가 없습니다.\n다른 단어로 다시 검색해보세요.",
+            f"❌ '<b>{html.escape(query)}</b>' · 🏠 <b>{html.escape(branch_label)}</b> 검색 결과가 없습니다.\n"
+            f"다른 단어로 다시 검색해보세요.{hint}",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -784,6 +968,13 @@ async def handle_plain_text_search(update: Update, context: ContextTypes.DEFAULT
     if len(text) < AUTO_SEARCH_MIN_LENGTH or text[0] in "/!":
         return
 
+    args, branch_override, explicit = _extract_branch_filter(
+        text.split(), allow_bare_leading=True
+    )
+    query = " ".join(args).strip()
+    if not query:
+        return
+
     now = time.monotonic()
     if now - LAST_AUTO_SEARCH.get(chat.id, 0.0) < AUTO_SEARCH_COOLDOWN_SECONDS:
         return
@@ -795,14 +986,16 @@ async def handle_plain_text_search(update: Update, context: ContextTypes.DEFAULT
                 LAST_AUTO_SEARCH.pop(chat_id, None)
 
     # A bare toy ID (e.g. JR02269) opens the detail card directly.
-    if TOY_ID_PATTERN.match(text):
-        toy_id = text.upper()
+    if TOY_ID_PATTERN.match(query):
+        toy_id = query.upper()
         info, _ = await _get_toy_detail(toy_id)
         if info:
             await _send_toy_detail(msg, toy_id)
             return
 
-    await _run_search(msg, chat, text)
+    default_branch = await STORE.get_default_branch(chat.id)
+    branch_filter = branch_override if explicit else default_branch
+    await _run_search(msg, chat, query, branch_filter, default_branch)
 
 
 async def handle_search_page(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -846,6 +1039,64 @@ async def handle_search_page(update: Update, context: ContextTypes.DEFAULT_TYPE)
             # Tapping the same page twice raises "Message is not modified".
             if "not modified" not in str(e).lower():
                 logger.warning("Failed to edit search page: %s", e)
+
+
+async def handle_search_branch_switch(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Switch a search result list between all branches and the default branch."""
+    query = update.callback_query
+    if not query or not query.message:
+        return
+
+    data = query.data or ""
+    try:
+        _, token, target = data.split(":", 2)
+    except ValueError:
+        await query.answer()
+        return
+
+    _purge_search_sessions()
+    session = SEARCH_SESSIONS.get(token)
+    if not session or session.chat_id != query.message.chat_id:
+        await query.answer(
+            "검색 결과가 만료되었습니다. /검색을 다시 실행해주세요.",
+            show_alert=True,
+        )
+        return
+
+    async with session.lock:
+        session.default_branch = await STORE.get_default_branch(session.chat_id)
+        new_filter = None if target == "all" else session.default_branch
+        if new_filter == session.branch_filter:
+            await query.answer("이미 이 지점으로 보고 있습니다.")
+            return
+
+        await query.answer("검색 중...")
+        session.branch_filter = new_filter
+        session.results = []
+        session.branch_next = {}
+        session.branch_total = {}
+
+        pages = await search_toys_page(
+            session.query, branches=_branches_for(new_filter)
+        )
+        for page in pages:
+            session.branch_total[page.branch] = page.total
+            session.branch_next[page.branch] = 2
+        session.results = _dedupe(_interleave(pages))
+        await _ensure_results(session, SEARCH_PAGE_SIZE)
+
+        try:
+            await query.edit_message_text(
+                _render_search_page(session, 1),
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=_search_keyboard(session, 1),
+            )
+        except Exception as e:
+            if "not modified" not in str(e).lower():
+                logger.warning("Failed to switch search branch: %s", e)
 
 
 async def handle_detail(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -918,10 +1169,14 @@ async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 async def _send_borrow_confirmation(
-    message, info: ToyInfo, due: date | None, overridden: bool
+    message,
+    info: ToyInfo,
+    due: date | None,
+    overridden: bool,
+    note: str | None = None,
 ) -> None:
     """Send the borrowed-toy confirmation with a photo when available."""
-    caption = _format_borrow_caption(info, due, date.today(), overridden)
+    caption = _format_borrow_caption(info, due, date.today(), overridden, note)
     image: bytes | None = None
     if info.image_url:
         image = await fetch_toy_image(info.image_url)
@@ -961,12 +1216,16 @@ async def cmd_borrow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     args = _extract_command_args(update, context)
+    args, branch_override, explicit = _extract_branch_filter(
+        args, allow_bare_leading=False
+    )
     if not args:
         await msg.reply_text(
             "사용법: <code>/빌림 &lt;물품명 또는 고유번호&gt; [반납일]</code>\n"
             "예시 1: <code>/빌림 JR02269</code> (반납일은 사이트에서 자동 조회)\n"
             "예시 2: <code>/빌림 JR02269 2026-09-29</code> (반납일 직접 지정)\n"
-            "예시 3: <code>/빌림 아가보행기1 09-29</code>",
+            "예시 3: <code>/빌림 아가보행기1 09-29</code>\n"
+            "전체 지점에서 찾으려면 <code>/빌림 아가보행기1 @전체</code>",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -990,37 +1249,43 @@ async def cmd_borrow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
         return
 
+    default_branch = await STORE.get_default_branch(chat.id)
+    branch_filter = branch_override if explicit else default_branch
+
     await msg.reply_text(
         f"🔍 '<code>{html.escape(query)}</code>' 정보를 확인 중입니다...",
         parse_mode=ParseMode.HTML,
     )
 
     info = await get_toy_info(query)
+    used_fallback = False
     if not info:
-        results = await search_toys(query)
+        target_id, results, used_fallback = await _lookup_toy_candidates(
+            query, branch_filter
+        )
         if not results:
+            branch_note = (
+                f" (<b>{html.escape(branch_filter)}</b> 우선 검색)"
+                if branch_filter
+                else ""
+            )
             await msg.reply_text(
-                f"❌ '<b>{html.escape(query)}</b>'에 해당하는 물품을 찾을 수 없습니다.\n"
+                f"❌ '<b>{html.escape(query)}</b>'{branch_note}에 해당하는 물품을 찾을 수 없습니다.\n"
                 "물품명이나 고유번호(예: <code>JR02269</code>)를 다시 확인해주세요.",
                 parse_mode=ParseMode.HTML,
             )
             return
 
-        norm_query = query.replace(" ", "").lower()
-        exact_matches = [
-            r for r in results if r.name.replace(" ", "").lower() == norm_query
-        ]
-        target_id: str | None = None
-        if len(results) == 1:
-            target_id = results[0].toy_id
-        elif len(exact_matches) == 1:
-            target_id = exact_matches[0].toy_id
-        else:
+        if not target_id:
             date_suffix = f" {due.isoformat()}" if due else ""
             lines = [
-                f"🔍 '<b>{html.escape(query)}</b>' 검색 결과 <b>{len(results)}건</b>입니다.\n"
-                "빌린 물품을 선택해 다시 등록해주세요:\n"
+                f"🔍 '<b>{html.escape(query)}</b>' 검색 결과 <b>{len(results)}건</b>입니다."
             ]
+            if used_fallback and branch_filter:
+                lines.append(
+                    f"ℹ️ <b>{html.escape(branch_filter)}</b>에는 없어 전체 지점에서 찾았습니다."
+                )
+            lines.append("빌린 물품을 선택해 다시 등록해주세요:\n")
             for i, r in enumerate(results[:10], start=1):
                 status_emoji = "🟢" if r.is_available else "🔴"
                 branch_tag = f" | 🏠 <b>{html.escape(r.branch)}</b>" if r.branch else ""
@@ -1067,7 +1332,12 @@ async def cmd_borrow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         due_date=effective_due.isoformat() if effective_due else None,
         manual_due=True if overridden else False,
     )
-    await _send_borrow_confirmation(msg, info, effective_due, overridden)
+    fallback_note = None
+    if used_fallback and branch_filter:
+        fallback_note = f"{branch_filter}에는 없어 전체 지점에서 찾았습니다."
+    await _send_borrow_confirmation(
+        msg, info, effective_due, overridden, fallback_note
+    )
 
 
 async def cmd_borrowed(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1330,6 +1600,54 @@ async def cmd_interval(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     )
 
 
+async def cmd_branch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Show or change the chat's default branch for searches."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or not chat:
+        return
+
+    args = _extract_command_args(update, context)
+    current = await STORE.get_default_branch(chat.id)
+    if not args:
+        await msg.reply_text(
+            f"🏠 현재 기본 지점은 <b>{html.escape(_branch_label(current))}</b>입니다.\n\n"
+            "<b>변경 방법</b>\n"
+            "• <code>/지점 명륜</code> · <code>/지점 창신</code> · <code>/지점 옥인</code>\n"
+            "• 전체 지점: <code>/지점 전체</code>\n\n"
+            "💡 기본 지점이 있어도 그때만 전체에서 찾으려면 "
+            "<code>/검색 물품명 @전체</code>를 사용하세요.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=MAIN_KEYBOARD,
+        )
+        return
+
+    recognized, value = _parse_branch_name(args[0])
+    if not recognized:
+        await msg.reply_text(
+            "⚠️ 지점을 확인할 수 없습니다.\n"
+            "사용 가능: <code>명륜</code>, <code>창신</code>, <code>옥인</code>, <code>전체</code>\n"
+            "예시: <code>/지점 명륜</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=MAIN_KEYBOARD,
+        )
+        return
+
+    await STORE.set_default_branch(chat.id, value, DEFAULT_INTERVAL_MINUTES)
+    if value:
+        text = (
+            f"✅ 기본 지점이 <b>{html.escape(value)}</b>으로 설정되었습니다.\n\n"
+            "이제 <code>/검색</code>, 1:1 자동검색, <code>/추가</code>·<code>/빌림</code> 이름 검색에 적용됩니다.\n"
+            f"💡 이번만 전체에서 찾으려면 <code>/검색 물품명 @전체</code>"
+        )
+    else:
+        text = (
+            "✅ 기본 지점이 <b>전체 지점</b>으로 설정되었습니다.\n\n"
+            "이제 모든 검색이 명륜·창신·옥인 전체를 대상으로 동작합니다."
+        )
+    await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=MAIN_KEYBOARD)
+
+
 async def handle_korean_commands(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle Korean commands starting with '/' or '!' (e.g. /추가, !추가, /목록, !목록)."""
     msg = update.effective_message
@@ -1355,6 +1673,8 @@ async def handle_korean_commands(update: Update, context: ContextTypes.DEFAULT_T
         await cmd_status(update, context)
     elif cmd in ("주기", "간격"):
         await cmd_interval(update, context)
+    elif cmd in ("지점", "지역"):
+        await cmd_branch(update, context)
     elif cmd in ("빌림", "대여"):
         await cmd_borrow(update, context)
     elif cmd in ("빌린목록", "빌린"):
@@ -1581,6 +1901,7 @@ async def post_init(application: Application) -> None:
         BotCommand("list", "감시 중인 물품 목록"),
         BotCommand("search", "장난감 검색"),
         BotCommand("interval", "감시 주기 확인 및 변경"),
+        BotCommand("branch", "기본 지점 설정"),
         BotCommand("del", "물품 삭제"),
         BotCommand("borrow", "빌린 장난감 등록"),
         BotCommand("borrowed", "빌린 장난감 목록"),
@@ -1634,10 +1955,12 @@ def main() -> None:
     app.add_handler(CommandHandler(["list"], cmd_list))
     app.add_handler(CommandHandler(["status", "check"], cmd_status))
     app.add_handler(CommandHandler(["interval"], cmd_interval))
+    app.add_handler(CommandHandler(["branch"], cmd_branch))
     app.add_handler(CommandHandler(["borrow"], cmd_borrow))
     app.add_handler(CommandHandler(["borrowed"], cmd_borrowed))
     app.add_handler(CommandHandler(["return"], cmd_return))
     app.add_handler(CallbackQueryHandler(handle_search_page, pattern=r"^sp:"))
+    app.add_handler(CallbackQueryHandler(handle_search_branch_switch, pattern=r"^sb:"))
     app.add_handler(CallbackQueryHandler(handle_detail, pattern=r"^dt:"))
     app.add_handler(CallbackQueryHandler(handle_toy_callback))
 

@@ -363,19 +363,31 @@ async def search_branch_page(
 
 
 async def search_toys_page(
-    query: str, page: int = 1, timeout: float = 15.0
+    query: str,
+    page: int = 1,
+    timeout: float = 15.0,
+    branches: list[tuple[str, str]] | None = None,
 ) -> list[BranchSearchPage]:
-    """Asynchronously search one page of toys across all branches."""
+    """Asynchronously search one page of toys.
+
+    ``branches`` limits the search to the given ``(query, label)`` pairs;
+    ``None`` searches every branch.
+    """
+    selected = list(branches) if branches is not None else list(BRANCH_LIST)
     tasks = [
         asyncio.to_thread(_search_branch_sync, b_q, b_l, query, page, timeout)
-        for b_q, b_l in BRANCH_LIST
+        for b_q, b_l in selected
     ]
     return list(await asyncio.gather(*tasks))
 
 
-async def search_toys(query: str, timeout: float = 15.0) -> list[ToySearchResult]:
-    """Asynchronously search toys across all branches (명륜점, 창신점, 옥인점)."""
-    pages = await search_toys_page(query, 1, timeout)
+async def search_toys(
+    query: str,
+    timeout: float = 15.0,
+    branches: list[tuple[str, str]] | None = None,
+) -> list[ToySearchResult]:
+    """Asynchronously search toys, optionally limited to specific branches."""
+    pages = await search_toys_page(query, 1, timeout, branches=branches)
     combined: list[ToySearchResult] = []
     for page in pages:
         combined.extend(page.results)

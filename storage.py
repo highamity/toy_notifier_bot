@@ -78,10 +78,15 @@ class ToyStore:
                     """
                     CREATE TABLE IF NOT EXISTS chat_settings (
                         chat_id INTEGER PRIMARY KEY,
-                        interval_minutes INTEGER NOT NULL DEFAULT 120
+                        interval_minutes INTEGER NOT NULL DEFAULT 120,
+                        default_branch TEXT
                     )
                     """
                 )
+                try:
+                    conn.execute("ALTER TABLE chat_settings ADD COLUMN default_branch TEXT")
+                except sqlite3.OperationalError:
+                    pass
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS borrowed_toys (
@@ -300,6 +305,50 @@ class ToyStore:
                         interval_minutes = excluded.interval_minutes
                     """,
                     (chat_id, minutes),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    async def get_default_branch(self, chat_id: int) -> str | None:
+        return await asyncio.to_thread(self._get_default_branch_sync, chat_id)
+
+    def _get_default_branch_sync(self, chat_id: int) -> str | None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT default_branch FROM chat_settings WHERE chat_id = ?",
+                    (chat_id,),
+                ).fetchone()
+                if row and row["default_branch"]:
+                    return str(row["default_branch"])
+                return None
+            finally:
+                conn.close()
+
+    async def set_default_branch(
+        self, chat_id: int, branch: str | None, default_interval: int = 120
+    ) -> None:
+        await asyncio.to_thread(
+            self._set_default_branch_sync, chat_id, branch, default_interval
+        )
+
+    def _set_default_branch_sync(
+        self, chat_id: int, branch: str | None, default_interval: int
+    ) -> None:
+        value = branch or None
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO chat_settings (chat_id, interval_minutes, default_branch)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(chat_id) DO UPDATE SET
+                        default_branch = excluded.default_branch
+                    """,
+                    (chat_id, default_interval, value),
                 )
                 conn.commit()
             finally:
