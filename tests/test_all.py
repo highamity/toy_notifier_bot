@@ -27,7 +27,15 @@ from bot import (
     handle_plain_text_search,
     handle_search_page,
 )
-from crawler import BranchSearchPage, ToyInfo, ToySearchResult, get_toy_info
+from crawler import (
+    BranchSearchPage,
+    ChildroomDay,
+    ChildroomSlot,
+    ToyInfo,
+    ToySearchResult,
+    _parse_childroom_slot,
+    get_toy_info,
+)
 from storage import ToyStore
 
 
@@ -1107,6 +1115,144 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(toys[0].toy_id, "JR5")
         self.assertEqual(toys[0].due_date, "2026-09-29")
         self.assertTrue(toys[0].due_manual)
+
+    # ------------------------------------------------------------------
+    # 하늘열린육아방 reservation status
+    # ------------------------------------------------------------------
+
+    def test_parse_childroom_slot(self):
+        li = (
+            "<li><a href=\"javascript:goApply2('2026-12-07','1','1');\">"
+            "1회차(10:00 ~ 11:50) <span class='c_man'>팀수 \t: 2 / 7</span>&nbsp;"
+            "<span class='c_man'>인원수 : 4 / 15</span>"
+            "<span class='r_app rBtn'>이용가능</span></a></li>"
+        )
+        slot = _parse_childroom_slot(li)
+        self.assertIsNotNone(slot)
+        self.assertEqual(slot.round_no, 1)
+        self.assertEqual(slot.time_range, "10:00 ~ 11:50")
+        self.assertEqual((slot.team_used, slot.team_cap), (2, 7))
+        self.assertEqual((slot.people_used, slot.people_cap), (4, 15))
+        self.assertTrue(slot.available)
+        self.assertEqual(slot.status, "이용가능")
+
+        full = (
+            "<li><a href=\"javascript:alert('이용 마감되었습니다.');\">"
+            "1회차(10:00 ~ 11:50) <span class='r_end rBtn'>기관예약</span></a></li>"
+        )
+        slot = _parse_childroom_slot(full)
+        self.assertIsNotNone(slot)
+        self.assertFalse(slot.available)
+        self.assertEqual(slot.status, "기관예약")
+        self.assertEqual(slot.team_cap, 0)
+
+    def test_parse_childroom_date(self):
+        base = date(2026, 12, 5)
+        self.assertEqual(bot._parse_childroom_date("오늘", base), base)
+        self.assertEqual(bot._parse_childroom_date("내일", base), date(2026, 12, 6))
+        self.assertEqual(bot._parse_childroom_date("12-10", base), date(2026, 12, 10))
+        self.assertEqual(
+            bot._parse_childroom_date("2026-12-10", base), date(2026, 12, 10)
+        )
+        # Nearest occurrence: January in December means next year, December 1 stays past.
+        self.assertEqual(bot._parse_childroom_date("01-05", base), date(2027, 1, 5))
+        self.assertEqual(bot._parse_childroom_date("12-01", base), date(2026, 12, 1))
+        self.assertIsNone(bot._parse_childroom_date("13-40", base))
+        self.assertIsNone(bot._parse_childroom_date("보행기", base))
+
+    def test_render_childroom_day(self):
+        day = ChildroomDay(
+            date=date(2026, 12, 7),
+            slots=[
+                ChildroomSlot(1, "10:00 ~ 11:50", 0, 7, 0, 15, "이용가능", True),
+                ChildroomSlot(2, "13:00 ~ 14:50", 7, 7, 15, 15, "기관예약", False),
+            ],
+        )
+        text = bot._render_childroom_day(day, date(2026, 12, 5))
+        self.assertIn("2026-12-07", text)
+        self.assertIn("1회차", text)
+        self.assertIn("이용가능", text)
+        self.assertIn("기관예약", text)
+        self.assertIn("팀 0/7", text)
+
+        closed = ChildroomDay(date=date(2026, 12, 6), closed=True)
+        text = bot._render_childroom_day(closed, date(2026, 12, 5))
+        self.assertIn("휴관일", text)
+
+    async def test_childroom_command(self):
+        day = ChildroomDay(
+            date=date(2026, 12, 7),
+            slots=[ChildroomSlot(1, "10:00 ~ 11:50", 0, 7, 0, 15, "이용가능", True)],
+        )
+        update = MagicMock()
+        update.effective_chat.id = 1001
+        update.effective_message.text = "/육아방 2026-12-07"
+        update.effective_message.reply_text = AsyncMock()
+        context = MagicMock()
+        context.args = []
+
+        with patch.object(bot, "get_childroom_day", AsyncMock(return_value=day)):
+            await handle_korean_commands(update, context)
+
+        texts = [c[0][0] for c in update.effective_message.reply_text.call_args_list]
+        self.assertTrue(any("2026-12-07" in t and "1회차" in t for t in texts))
+        final_kwargs = update.effective_message.reply_text.call_args_list[-1].kwargs
+        self.assertIn("reply_markup", final_kwargs)
+
+    async def test_childroom_unopened_month(self):
+        update = MagicMock()
+        update.effective_chat.id = 1001
+        update.effective_message.text = "/육아방 2027-01-05"
+        update.effective_message.reply_text = AsyncMock()
+        context = MagicMock()
+        context.args = []
+
+        with patch.object(bot, "get_childroom_day", AsyncMock(return_value=None)):
+            await handle_korean_commands(update, context)
+
+        texts = [c[0][0] for c in update.effective_message.reply_text.call_args_list]
+        self.assertTrue(any("아직 열리지 않았습니다" in t for t in texts))
+
+    async def test_childroom_closed_today_shows_next_open(self):
+        today = date(2026, 12, 6)
+        closed = ChildroomDay(date=today, closed=True)
+        nxt = ChildroomDay(
+            date=date(2026, 12, 7),
+            slots=[ChildroomSlot(1, "10:00 ~ 11:50", 0, 7, 0, 15, "이용가능", True)],
+        )
+
+        with patch.object(
+            bot, "get_childroom_day", AsyncMock(return_value=closed)
+        ), patch.object(
+            bot, "get_childroom_nearest_open", AsyncMock(return_value=nxt)
+        ):
+            text = await bot._build_childroom_text(today, today)
+
+        self.assertIn("휴관일", text)
+        self.assertIn("다음 운영일", text)
+        self.assertIn("2026-12-07", text)
+
+    async def test_childroom_callback(self):
+        day = ChildroomDay(
+            date=date(2026, 12, 8),
+            slots=[ChildroomSlot(2, "13:00 ~ 14:50", 1, 7, 2, 15, "이용가능", True)],
+        )
+        callback = MagicMock()
+        callback.data = "cr:2026-12-08"
+        callback.message.chat_id = 1001
+        callback.answer = AsyncMock()
+        callback.edit_message_text = AsyncMock()
+        update = MagicMock()
+        update.callback_query = callback
+
+        with patch.object(bot, "get_childroom_day", AsyncMock(return_value=day)):
+            await bot.handle_childroom_callback(update, MagicMock())
+
+        callback.edit_message_text.assert_awaited()
+        text = callback.edit_message_text.call_args[0][0]
+        self.assertIn("2026-12-08", text)
+        self.assertIn("2회차", text)
+        self.assertIn("reply_markup", callback.edit_message_text.call_args.kwargs)
 
 
 if __name__ == "__main__":

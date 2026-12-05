@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import html
 import logging
 import os
@@ -50,9 +50,12 @@ from telegram.ext import (
 from crawler import (
     BRANCH_LIST,
     PAGE_SIZE,
+    ChildroomDay,
     ToyInfo,
     ToySearchResult,
     fetch_toy_image,
+    get_childroom_day,
+    get_childroom_nearest_open,
     get_toy_info,
     search_branch_page,
     search_toys,
@@ -98,6 +101,9 @@ BRANCH_ALIASES: dict[str, str | None] = {
 }
 
 RESERVATION_URL = "https://www.jnccic.or.kr/main/main.php?categoryid=04&menuid=01&groupid=02"
+CHILDROOM_RESERVATION_URL = (
+    "https://www.jnccic.or.kr/main/main.php?categoryid=04&menuid=02&groupid=01&partid=02"
+)
 
 # Bot username is required to build t.me deep links. It is auto-detected in
 # post_init(); BOT_USERNAME can also be supplied through the environment.
@@ -124,6 +130,7 @@ MAIN_KEYBOARD = ReplyKeyboardMarkup(
             KeyboardButton("!빌림"),
             KeyboardButton("!빌린목록"),
             KeyboardButton("!지점"),
+            KeyboardButton("!육아방"),
         ],
     ],
     resize_keyboard=True,
@@ -711,6 +718,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• <code>/추가 &lt;물품명 또는 고유번호&gt;</code> : 감시할 장난감 추가 (예: <code>/추가 아가보행기1</code> 또는 <code>/추가 JR02269</code>)\n"
         "• <code>/검색 [지점] &lt;물품명&gt;</code> : 장난감 검색 (예: <code>/검색 보행기</code>, <code>/검색 명륜 보행기</code>)\n"
         "• <code>/지점 [명륜|창신|옥인|전체]</code> : 이 채팅방의 기본 지점 설정 (예: <code>/지점 명륜</code>)\n"
+        "• <code>/육아방 [날짜]</code> : 하늘열린육아방 회차별 예약 현황 (예: <code>/육아방</code>, <code>/육아방 12-10</code>)\n"
         "• <code>/목록</code> : 현재 감시 중인 장난감 목록 조회\n"
         "• <code>/상태</code> : 등록된 장난감 실시간 상태 즉시 확인\n"
         "• <code>/주기 &lt;분&gt;</code> : 감시 주기 변경 (예: <code>/주기 120</code>, 기본 2시간)\n"
@@ -1555,6 +1563,218 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     )
 
 
+# ---------------------------------------------------------------------------
+# 하늘열린육아방 (공동육아방) reservation status
+# ---------------------------------------------------------------------------
+
+CHILDROOM_DATE_FORMATS = ("%Y-%m-%d", "%Y.%m.%d", "%Y/%m/%d")
+
+
+def _format_childroom_date(value: date) -> str:
+    return f"{value.isoformat()} ({WEEKDAYS_KO[value.weekday()]})"
+
+
+def _parse_childroom_date(text: str, today: date | None = None) -> date | None:
+    """Parse a child-care room date (YYYY-MM-DD, MM-DD, 오늘, 내일)."""
+    value = (text or "").strip()
+    if not value:
+        return None
+
+    base = today or date.today()
+    if value in ("오늘", "today"):
+        return base
+    if value in ("내일", "tomorrow"):
+        return base + timedelta(days=1)
+
+    for fmt in CHILDROOM_DATE_FORMATS:
+        try:
+            return datetime.strptime(value, fmt).date()
+        except ValueError:
+            continue
+
+    for fmt in ("%m-%d", "%m/%d"):
+        try:
+            parsed = datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+        try:
+            candidate = date(base.year, parsed.month, parsed.day)
+        except ValueError:
+            return None
+        # Pick the occurrence nearest to today so "01-05" in December means next year.
+        if (candidate - base).days < -180:
+            try:
+                candidate = date(base.year + 1, parsed.month, parsed.day)
+            except ValueError:
+                return None
+        elif (candidate - base).days > 180:
+            try:
+                candidate = date(base.year - 1, parsed.month, parsed.day)
+            except ValueError:
+                return None
+        return candidate
+    return None
+
+
+def _render_childroom_day(
+    day: ChildroomDay,
+    today: date,
+    heading: str | None = None,
+    footer: bool = True,
+) -> str:
+    title = heading or "하늘열린육아방"
+    today_tag = " · 오늘" if day.date == today else ""
+    lines = [
+        f"🏠 <b>{html.escape(title)}</b> · <b>{_format_childroom_date(day.date)}</b>{today_tag}"
+    ]
+
+    if day.closed:
+        lines.append("")
+        lines.append("⚪ <b>휴관일</b>입니다.")
+        if footer:
+            lines.append("")
+            lines.append("※ 개인 회원은 예약 없이 이용 가능, 기관 회원·자조모임은 사전 예약")
+        return "\n".join(lines)
+
+    if not day.slots:
+        lines.append("")
+        lines.append("예약 정보가 없습니다.")
+        return "\n".join(lines)
+
+    lines.append("")
+    for slot in day.slots:
+        icon = "🟢" if slot.available else "🔴"
+        counts = ""
+        if slot.team_cap or slot.people_cap:
+            counts = (
+                f" · 팀 {slot.team_used}/{slot.team_cap}"
+                f" · 인원 {slot.people_used}/{slot.people_cap}"
+            )
+        lines.append(
+            f"<b>{slot.round_no}회차</b> {html.escape(slot.time_range)}\n"
+            f"   {icon} {html.escape(slot.status)}{counts}"
+        )
+
+    if footer:
+        lines.append("")
+        lines.append("※ 개인 회원은 예약 없이 이용 가능, 기관 회원·자조모임은 사전 예약")
+    return "\n".join(lines)
+
+
+async def _build_childroom_text(target: date, today: date) -> str:
+    day = await get_childroom_day(target)
+    if day is None:
+        if target < today:
+            return (
+                f"📅 <b>{_format_childroom_date(target)}</b>은 지난 날짜입니다.\n"
+                "오늘 이후 날짜를 조회해주세요."
+            )
+        return (
+            f"📅 <b>{_format_childroom_date(target)}</b> 예약 정보가 아직 열리지 않았습니다.\n"
+            "보통 해당 월이 시작되면 열립니다."
+        )
+
+    if day.closed and target == today:
+        text = _render_childroom_day(day, today, footer=False)
+        nearest = await get_childroom_nearest_open(target + timedelta(days=1))
+        if nearest:
+            text += "\n\n" + _render_childroom_day(nearest, today, heading="다음 운영일")
+        else:
+            text += "\n\n※ 개인 회원은 예약 없이 이용 가능, 기관 회원·자조모임은 사전 예약"
+        return text
+
+    return _render_childroom_day(day, today)
+
+
+def _childroom_keyboard(target: date, today: date) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                "◀ 이전날",
+                callback_data=f"cr:{(target - timedelta(days=1)).isoformat()}",
+            ),
+            InlineKeyboardButton(
+                "🏠 오늘",
+                callback_data=f"cr:{today.isoformat()}",
+            ),
+            InlineKeyboardButton(
+                "다음날 ▶",
+                callback_data=f"cr:{(target + timedelta(days=1)).isoformat()}",
+            ),
+        ],
+        [InlineKeyboardButton("🔗 예약 페이지", url=CHILDROOM_RESERVATION_URL)],
+    ]
+    return InlineKeyboardMarkup(rows)
+
+
+async def cmd_childroom(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/육아방 [날짜] — show 하늘열린육아방 reservation status."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or not chat:
+        return
+
+    args = _extract_command_args(update, context)
+    today = date.today()
+    target = today
+    if args:
+        parsed = _parse_childroom_date(" ".join(args), today)
+        if parsed is None:
+            await msg.reply_text(
+                "사용법: <code>/육아방 [날짜]</code>\n"
+                "예시: <code>/육아방</code> (오늘), <code>/육아방 12-10</code>, "
+                "<code>/육아방 2026-12-10</code>\n"
+                "💡 <code>오늘</code>, <code>내일</code>도 사용할 수 있습니다.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=MAIN_KEYBOARD,
+            )
+            return
+        target = parsed
+
+    await msg.reply_text(
+        f"🏠 <b>하늘열린육아방</b> {_format_childroom_date(target)} 현황을 확인 중입니다...",
+        parse_mode=ParseMode.HTML,
+    )
+    text = await _build_childroom_text(target, today)
+    await msg.reply_text(
+        text,
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+        reply_markup=_childroom_keyboard(target, today),
+    )
+
+
+async def handle_childroom_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Navigate 하늘열린육아방 status by day (callback data ``cr:YYYY-MM-DD``)."""
+    query = update.callback_query
+    if not query or not query.message:
+        return
+
+    data = query.data or ""
+    try:
+        _, raw = data.split(":", 1)
+        target = date.fromisoformat(raw)
+    except (ValueError, TypeError):
+        await query.answer()
+        return
+
+    await query.answer("확인 중...")
+    today = date.today()
+    text = await _build_childroom_text(target, today)
+    try:
+        await query.edit_message_text(
+            text,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=_childroom_keyboard(target, today),
+        )
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            logger.warning("Failed to edit childroom message: %s", e)
+
+
 async def cmd_interval(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.effective_message
     chat = update.effective_chat
@@ -1675,6 +1895,8 @@ async def handle_korean_commands(update: Update, context: ContextTypes.DEFAULT_T
         await cmd_interval(update, context)
     elif cmd in ("지점", "지역"):
         await cmd_branch(update, context)
+    elif cmd in ("육아방", "하늘", "공동육아방"):
+        await cmd_childroom(update, context)
     elif cmd in ("빌림", "대여"):
         await cmd_borrow(update, context)
     elif cmd in ("빌린목록", "빌린"):
@@ -1902,6 +2124,7 @@ async def post_init(application: Application) -> None:
         BotCommand("search", "장난감 검색"),
         BotCommand("interval", "감시 주기 확인 및 변경"),
         BotCommand("branch", "기본 지점 설정"),
+        BotCommand("childroom", "하늘육아방 예약 현황"),
         BotCommand("del", "물품 삭제"),
         BotCommand("borrow", "빌린 장난감 등록"),
         BotCommand("borrowed", "빌린 장난감 목록"),
@@ -1956,12 +2179,14 @@ def main() -> None:
     app.add_handler(CommandHandler(["status", "check"], cmd_status))
     app.add_handler(CommandHandler(["interval"], cmd_interval))
     app.add_handler(CommandHandler(["branch"], cmd_branch))
+    app.add_handler(CommandHandler(["childroom"], cmd_childroom))
     app.add_handler(CommandHandler(["borrow"], cmd_borrow))
     app.add_handler(CommandHandler(["borrowed"], cmd_borrowed))
     app.add_handler(CommandHandler(["return"], cmd_return))
     app.add_handler(CallbackQueryHandler(handle_search_page, pattern=r"^sp:"))
     app.add_handler(CallbackQueryHandler(handle_search_branch_switch, pattern=r"^sb:"))
     app.add_handler(CallbackQueryHandler(handle_detail, pattern=r"^dt:"))
+    app.add_handler(CallbackQueryHandler(handle_childroom_callback, pattern=r"^cr:"))
     app.add_handler(CallbackQueryHandler(handle_toy_callback))
 
     # Support Korean commands with '/' or '!' prefix (e.g. /추가, !추가, /목록, !목록, /상태, !상태 등)

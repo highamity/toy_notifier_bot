@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import date, timedelta
 import logging
 import re
 import ssl
+import time
 from typing import Optional
 import urllib.parse
 import urllib.request
@@ -29,6 +31,10 @@ BRANCH_LIST = [
 # The site returns 10 items per page for every branch.
 PAGE_SIZE = 10
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
+
+# 하늘열린육아방(명륜) reservation calendar.
+CHILDROOM_LABEL = "하늘열린육아방(명륜)"
+CHILDROOM_MONTH_TTL_SECONDS = 60
 
 
 def _ssl_context() -> ssl.SSLContext:
@@ -75,6 +81,166 @@ class BranchSearchPage:
     @property
     def has_next(self) -> bool:
         return self.page * PAGE_SIZE < self.total
+
+
+@dataclass
+class ChildroomSlot:
+    """One reservation round (회차) for the child-care room."""
+
+    round_no: int
+    time_range: str
+    team_used: int = 0
+    team_cap: int = 0
+    people_used: int = 0
+    people_cap: int = 0
+    status: str = ""
+    available: bool = False
+
+
+@dataclass
+class ChildroomDay:
+    """Reservation status for a single day of the child-care room."""
+
+    date: date
+    closed: bool = False
+    slots: list[ChildroomSlot] = field(default_factory=list)
+
+
+def _parse_childroom_slot(li_html: str) -> Optional[ChildroomSlot]:
+    """Parse one ``<li>`` slot from the reservation calendar popup."""
+    text = " ".join(re.sub(r"<[^>]+>", " ", li_html).split())
+    m_round = re.search(r"(\d+)\s*회차\s*\(([^)]*)\)", text)
+    if not m_round:
+        return None
+
+    m_team = re.search(r"팀수\s*:\s*(\d+)\s*/\s*(\d+)", text)
+    m_people = re.search(r"인원수\s*:\s*(\d+)\s*/\s*(\d+)", text)
+    m_status = re.search(
+        r"<span[^>]*class=['\"]([^'\"]*rBtn[^'\"]*)['\"][^>]*>(.*?)</span>",
+        li_html,
+        re.DOTALL,
+    )
+
+    classes = m_status.group(1) if m_status else ""
+    status = re.sub(r"<[^>]+>", "", m_status.group(2)).strip() if m_status else ""
+    available = "r_app" in classes or "이용가능" in status
+    if not status:
+        status = "이용가능" if available else "마감"
+
+    return ChildroomSlot(
+        round_no=int(m_round.group(1)),
+        time_range=m_round.group(2).strip(),
+        team_used=int(m_team.group(1)) if m_team else 0,
+        team_cap=int(m_team.group(2)) if m_team else 0,
+        people_used=int(m_people.group(1)) if m_people else 0,
+        people_cap=int(m_people.group(2)) if m_people else 0,
+        status=status,
+        available=available,
+    )
+
+
+def _fetch_childroom_month_sync(
+    year: int, month: int, timeout: float = 15.0
+) -> dict[date, ChildroomDay]:
+    """Synchronous fetch and parse of one month's child-care room calendar."""
+    ctx = _ssl_context()
+    payload = {
+        "board": "list",
+        "categoryid": "04",
+        "menuid": "02",
+        "groupid": "01",
+        "partid": "02",
+        "ymd": f"{year:04d}-{month:02d}-01",
+        "sch_event_type": "1",
+        "sch_event_gubun": "1",
+    }
+    encoded = urllib.parse.urlencode(payload).encode("utf-8")
+    req = urllib.request.Request(
+        SEARCH_URL,
+        data=encoded,
+        headers={
+            "User-Agent": SITE_USER_AGENT,
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+    )
+
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
+            html = resp.read().decode("utf-8", errors="replace")
+    except Exception as e:
+        logger.error("Failed to fetch childroom calendar %04d-%02d: %s", year, month, e)
+        return {}
+
+    days: dict[date, ChildroomDay] = {}
+    cell_pattern = re.compile(
+        r'<div class="date">(\d{1,2})</div>(.*?)(?=<div class="date">|</tr>)',
+        re.DOTALL,
+    )
+    for cell in cell_pattern.finditer(html):
+        try:
+            day_date = date(year, month, int(cell.group(1)))
+        except ValueError:
+            continue
+
+        segment = cell.group(2)
+        closed = "reserv_cannot" in segment or "휴관" in segment
+
+        slots: list[ChildroomSlot] = []
+        popup = re.search(r"app_stateT_today'>(.*?)</ul>", segment, re.DOTALL)
+        if popup:
+            for li in re.findall(r"<li>(.*?)</li>", popup.group(1), re.DOTALL):
+                slot = _parse_childroom_slot(li)
+                if slot:
+                    slots.append(slot)
+
+        # Keep closed days and days that actually expose reservation data.
+        if closed or slots:
+            days[day_date] = ChildroomDay(date=day_date, closed=closed, slots=slots)
+
+    return days
+
+
+_CHILDROOM_CACHE: dict[tuple[int, int], tuple[float, dict[date, ChildroomDay]]] = {}
+
+
+async def get_childroom_month(
+    year: int,
+    month: int,
+    timeout: float = 15.0,
+    ttl: float = CHILDROOM_MONTH_TTL_SECONDS,
+) -> dict[date, ChildroomDay]:
+    """Fetch one month of child-care room reservations with a short cache."""
+    key = (year, month)
+    now = time.monotonic()
+    cached = _CHILDROOM_CACHE.get(key)
+    if cached and now - cached[0] < ttl:
+        return cached[1]
+
+    days = await asyncio.to_thread(_fetch_childroom_month_sync, year, month, timeout)
+    if days:
+        _CHILDROOM_CACHE[key] = (now, days)
+    return days
+
+
+async def get_childroom_day(
+    target: date, timeout: float = 15.0
+) -> Optional[ChildroomDay]:
+    """Return reservation status for a single day, if available."""
+    days = await get_childroom_month(target.year, target.month, timeout)
+    return days.get(target)
+
+
+async def get_childroom_nearest_open(
+    start: date, max_days: int = 14, timeout: float = 15.0
+) -> Optional[ChildroomDay]:
+    """Find the nearest non-closed day with reservation data from ``start``."""
+    current = start
+    for _ in range(max_days + 1):
+        day = await get_childroom_day(current, timeout)
+        if day and not day.closed and day.slots:
+            return day
+        current += timedelta(days=1)
+    return None
 
 
 def _fetch_toy_sync(toy_id: str, timeout: float = 15.0) -> Optional[ToyInfo]:
