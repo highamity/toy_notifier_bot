@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 import html
 import logging
 import os
@@ -58,7 +58,7 @@ from crawler import (
     search_toys,
     search_toys_page,
 )
-from storage import ToyStore
+from storage import BorrowedToy, ToyStore
 
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s %(message)s",
@@ -73,6 +73,12 @@ STORE = ToyStore(DB_PATH)
 DEFAULT_INTERVAL_MINUTES = int(os.environ.get("CHECK_INTERVAL_MINUTES", "120"))
 MIN_INTERVAL_MINUTES = 1
 MAX_INTERVAL_MINUTES = 1440
+
+# Return-date reminders: run once a day after this hour (server local time, KST).
+DUE_NOTIFY_HOUR = int(os.environ.get("DUE_NOTIFY_HOUR", "9"))
+DUE_CHECK_INTERVAL_SECONDS = 300
+DUE_REMINDER_STAGES = {7: "d7", 3: "d3", 1: "d1", 0: "d0"}
+WEEKDAYS_KO = "월화수목금토일"
 
 RESERVATION_URL = "https://www.jnccic.or.kr/main/main.php?categoryid=04&menuid=01&groupid=02"
 
@@ -96,7 +102,11 @@ MAIN_KEYBOARD = ReplyKeyboardMarkup(
             KeyboardButton("!주기"),
             KeyboardButton("!삭제"),
             KeyboardButton("!도움말"),
-        ]
+        ],
+        [
+            KeyboardButton("!빌림"),
+            KeyboardButton("!빌린목록"),
+        ],
     ],
     resize_keyboard=True,
     is_persistent=True,
@@ -110,6 +120,127 @@ def _format_interval(minutes: int) -> str:
     elif minutes >= 60:
         return f"{minutes // 60}시간 {minutes % 60}분"
     return f"{minutes}분"
+
+
+def _parse_due_date(text: str, today: date | None = None) -> date | None:
+    """Parse a due date. Supports YYYY-MM-DD, YYYY.MM.DD, YYYY/MM/DD and MM-DD."""
+    value = (text or "").strip()
+    if not value:
+        return None
+    for fmt in ("%Y-%m-%d", "%Y.%m.%d", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(value, fmt).date()
+        except ValueError:
+            continue
+
+    base = today or date.today()
+    for fmt in ("%m-%d", "%m/%d"):
+        try:
+            parsed = datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+        try:
+            candidate = date(base.year, parsed.month, parsed.day)
+        except ValueError:
+            return None
+        if candidate < base:
+            try:
+                candidate = date(base.year + 1, parsed.month, parsed.day)
+            except ValueError:
+                return None
+        return candidate
+    return None
+
+
+def _due_stage(days_left: int) -> str | None:
+    """Return the reminder stage for a number of days until the due date."""
+    if days_left < 0:
+        return "overdue"
+    return DUE_REMINDER_STAGES.get(days_left)
+
+
+def _format_due_date(value: date) -> str:
+    return f"{value.isoformat()} ({WEEKDAYS_KO[value.weekday()]})"
+
+
+def _days_left_text(due: date, today: date) -> str:
+    days = (due - today).days
+    if days > 0:
+        return f"D-{days}"
+    if days == 0:
+        return "D-day"
+    return f"D+{-days}"
+
+
+def _format_borrowed_list(toys: list[BorrowedToy], today: date) -> str:
+    lines = [f"📚 <b>빌린 장난감</b> ({len(toys)}개)\n"]
+    for index, toy in enumerate(toys, start=1):
+        branch = f" · 🏠 <b>{html.escape(toy.branch)}</b>" if toy.branch else ""
+        lines.append(
+            f"{index}. <b>{html.escape(toy.name)}</b> (<code>{html.escape(toy.toy_id)}</code>){branch}"
+        )
+        if toy.due_date:
+            try:
+                due = date.fromisoformat(toy.due_date)
+            except ValueError:
+                lines.append(f"   📅 반납일: {html.escape(toy.due_date)}")
+            else:
+                manual = " · 직접 지정" if toy.due_manual else ""
+                lines.append(
+                    f"   📅 반납일: {_format_due_date(due)} · <b>{_days_left_text(due, today)}</b>{manual}"
+                )
+        else:
+            lines.append("   📅 반납일: 미정")
+    lines.append("\n💡 반납 완료: <code>/반납 &lt;고유번호&gt;</code>")
+    return "\n".join(lines)
+
+
+def _format_due_reminder(toy: BorrowedToy, due: date, today: date) -> str:
+    days_left = (due - today).days
+    if days_left > 0:
+        head = f"⏰ <b>반납까지 {days_left}일 남았습니다</b>"
+    elif days_left == 0:
+        head = "⏰ <b>오늘이 반납일입니다</b>"
+    else:
+        head = f"🚨 <b>반납일이 {-days_left}일 지났습니다</b>"
+
+    lines = [
+        head,
+        "",
+        f"📦 <b>{html.escape(toy.name)}</b> (<code>{html.escape(toy.toy_id)}</code>)",
+    ]
+    if toy.branch:
+        lines.append(f"🏠 <b>{html.escape(toy.branch)}</b>")
+    lines.append(
+        f"📅 반납예정일: <b>{_format_due_date(due)}</b> · <b>{_days_left_text(due, today)}</b>"
+    )
+    lines.append("")
+    if days_left < 0:
+        lines.append("가능한 빨리 반납해주세요. 반납하셨다면 <code>/반납 &lt;고유번호&gt;</code>로 정리해주세요.")
+    else:
+        lines.append("잊지 말고 반납해주세요. 반납하셨다면 <code>/반납 &lt;고유번호&gt;</code>로 정리해주세요.")
+    return "\n".join(lines)
+
+
+def _format_borrow_caption(info: ToyInfo, due: date | None, today: date, overridden: bool) -> str:
+    lines = ["✅ <b>빌린 장난감으로 등록했습니다</b>", ""]
+    lines.append(
+        f"📦 <b>{html.escape(info.name)}</b> (<code>{html.escape(info.toy_id)}</code>)"
+    )
+    if info.branch:
+        lines.append(f"🏠 <b>{html.escape(info.branch)}</b>")
+    if due:
+        source = "직접 지정" if overridden else "사이트 조회"
+        lines.append(
+            f"📅 반납예정일: <b>{_format_due_date(due)}</b> · <b>{_days_left_text(due, today)}</b> ({source})"
+        )
+    else:
+        lines.append("📅 반납예정일: 미정 (사이트에 정보 없음)")
+        lines.append("💡 <code>/빌림 &lt;고유번호&gt; YYYY-MM-DD</code>로 직접 지정할 수 있습니다.")
+    lines.append("")
+    lines.append("🔔 D-7, D-3, D-1, D-day, 연체 다음날에 알림을 드립니다.")
+    lines.append("💡 반납 완료: <code>/반납 &lt;고유번호&gt;</code>")
+    return "\n".join(lines)
 
 
 def _format_toy_details(info: ToyInfo, interval_minutes: int) -> str:
@@ -465,8 +596,12 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• <code>/상태</code> : 등록된 장난감 실시간 상태 즉시 확인\n"
         "• <code>/주기 &lt;분&gt;</code> : 감시 주기 변경 (예: <code>/주기 120</code>, 기본 2시간)\n"
         "• <code>/삭제 &lt;고유번호&gt;</code> : 감시 목록에서 삭제 (예: <code>/삭제 JR02269</code>)\n"
+        "• <code>/빌림 &lt;물품명 또는 고유번호&gt; [반납일]</code> : 빌린 장난감 등록 (예: <code>/빌림 JR02269</code>, <code>/빌림 JR02269 2026-09-29</code>)\n"
+        "• <code>/빌린목록</code> : 빌린 장난감과 반납일 조회\n"
+        "• <code>/반납 &lt;고유번호&gt;</code> : 반납 완료 처리 (예: <code>/반납 JR02269</code>)\n"
         "• <code>/도움말</code> : 사용법 다시 보기\n\n"
         "💡 <i>명령어는 <code>!추가</code>, <code>!검색</code>, <code>!목록</code> 형태로도 사용 가능합니다.</i>\n"
+        "🔔 <i>빌린 장난감은 D-7, D-3, D-1, D-day, 연체 다음날에 알림을 보내드립니다.</i>\n"
         "💬 <i>1:1 채팅에서는 명령어 없이 물품명만 입력해도 검색됩니다.</i>"
     )
     await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=MAIN_KEYBOARD)
@@ -782,12 +917,271 @@ async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
 
 
+async def _send_borrow_confirmation(
+    message, info: ToyInfo, due: date | None, overridden: bool
+) -> None:
+    """Send the borrowed-toy confirmation with a photo when available."""
+    caption = _format_borrow_caption(info, due, date.today(), overridden)
+    image: bytes | None = None
+    if info.image_url:
+        image = await fetch_toy_image(info.image_url)
+    if image:
+        try:
+            await message.reply_photo(
+                photo=image,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        except Exception as e:
+            logger.warning("Failed to send borrow photo for %s: %s", info.toy_id, e)
+    await message.reply_text(
+        caption,
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+    )
+
+
+def _extract_command_args(update: Update, context: ContextTypes.DEFAULT_TYPE) -> list[str]:
+    args = list(context.args or [])
+    if not args:
+        msg = update.effective_message
+        raw_text = (msg.text or "").strip() if msg else ""
+        parts = raw_text.split()
+        if len(parts) >= 2:
+            args = parts[1:]
+    return args
+
+
+async def cmd_borrow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/빌림 <물품명 또는 고유번호> [YYYY-MM-DD] — register a borrowed toy."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or not chat:
+        return
+
+    args = _extract_command_args(update, context)
+    if not args:
+        await msg.reply_text(
+            "사용법: <code>/빌림 &lt;물품명 또는 고유번호&gt; [반납일]</code>\n"
+            "예시 1: <code>/빌림 JR02269</code> (반납일은 사이트에서 자동 조회)\n"
+            "예시 2: <code>/빌림 JR02269 2026-09-29</code> (반납일 직접 지정)\n"
+            "예시 3: <code>/빌림 아가보행기1 09-29</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    due: date | None = None
+    overridden = False
+    query_parts = list(args)
+    if len(query_parts) >= 2:
+        parsed = _parse_due_date(query_parts[-1])
+        if parsed:
+            due = parsed
+            overridden = True
+            query_parts = query_parts[:-1]
+
+    query = " ".join(query_parts).strip()
+    if not query:
+        await msg.reply_text(
+            "⚠️ 물품명 또는 고유번호를 함께 입력해주세요.\n"
+            "예시: <code>/빌림 JR02269 2026-09-29</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    await msg.reply_text(
+        f"🔍 '<code>{html.escape(query)}</code>' 정보를 확인 중입니다...",
+        parse_mode=ParseMode.HTML,
+    )
+
+    info = await get_toy_info(query)
+    if not info:
+        results = await search_toys(query)
+        if not results:
+            await msg.reply_text(
+                f"❌ '<b>{html.escape(query)}</b>'에 해당하는 물품을 찾을 수 없습니다.\n"
+                "물품명이나 고유번호(예: <code>JR02269</code>)를 다시 확인해주세요.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        norm_query = query.replace(" ", "").lower()
+        exact_matches = [
+            r for r in results if r.name.replace(" ", "").lower() == norm_query
+        ]
+        target_id: str | None = None
+        if len(results) == 1:
+            target_id = results[0].toy_id
+        elif len(exact_matches) == 1:
+            target_id = exact_matches[0].toy_id
+        else:
+            date_suffix = f" {due.isoformat()}" if due else ""
+            lines = [
+                f"🔍 '<b>{html.escape(query)}</b>' 검색 결과 <b>{len(results)}건</b>입니다.\n"
+                "빌린 물품을 선택해 다시 등록해주세요:\n"
+            ]
+            for i, r in enumerate(results[:10], start=1):
+                status_emoji = "🟢" if r.is_available else "🔴"
+                branch_tag = f" | 🏠 <b>{html.escape(r.branch)}</b>" if r.branch else ""
+                lines.append(
+                    f"{i}. <b>{html.escape(r.name)}</b> (<code>{html.escape(r.toy_id)}</code>){branch_tag}\n"
+                    f"   상태: {status_emoji} {html.escape(r.status)}\n"
+                    f"   👉 <code>/빌림 {html.escape(r.toy_id)}{date_suffix}</code>\n"
+                )
+            if len(results) > 10:
+                lines.append("<i>(상위 10건만 표시됩니다. 더 정확한 물품명을 입력해주세요)</i>")
+            await msg.reply_text(
+                "\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True
+            )
+            return
+
+        info = await get_toy_info(target_id)
+        if not info:
+            await msg.reply_text("❌ 물품 상세 정보를 불러오지 못했습니다. 잠시 후 다시 시도해주세요.")
+            return
+
+    if info.is_available:
+        await msg.reply_text(
+            f"⚠️ <b>{html.escape(info.name)}</b> (<code>{html.escape(info.toy_id)}</code>)은(는) "
+            "사이트 기준 <b>대여중</b>이 아닙니다.\n\n"
+            "빌린 물품만 등록할 수 있습니다. 현재 상태를 확인해주세요.",
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+        return
+
+    site_due = None
+    if info.return_date:
+        try:
+            site_due = date.fromisoformat(info.return_date)
+        except ValueError:
+            site_due = None
+
+    effective_due = due or site_due
+    await STORE.upsert_borrowed_toy(
+        chat_id=chat.id,
+        toy_id=info.toy_id,
+        name=info.name,
+        branch=info.branch or "",
+        due_date=effective_due.isoformat() if effective_due else None,
+        manual_due=True if overridden else False,
+    )
+    await _send_borrow_confirmation(msg, info, effective_due, overridden)
+
+
+async def cmd_borrowed(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/빌린목록 — list borrowed toys and their due dates."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or not chat:
+        return
+
+    toys = await STORE.get_borrowed_toys(chat.id)
+    if not toys:
+        await msg.reply_text(
+            "📚 현재 등록된 빌린 장난감이 없습니다.\n\n"
+            "<code>/빌림 &lt;고유번호&gt;</code> 명령어로 등록해보세요!\n"
+            "예: <code>/빌림 JR02269</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=MAIN_KEYBOARD,
+        )
+        return
+
+    await msg.reply_text(
+        _format_borrowed_list(toys, date.today()),
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+        reply_markup=MAIN_KEYBOARD,
+    )
+
+
+async def cmd_return(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/반납 <고유번호> — mark a borrowed toy as returned."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or not chat:
+        return
+
+    args = _extract_command_args(update, context)
+    if not args:
+        toys = await STORE.get_borrowed_toys(chat.id)
+        if not toys:
+            await msg.reply_text(
+                "📚 현재 등록된 빌린 장난감이 없습니다.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=MAIN_KEYBOARD,
+            )
+            return
+
+        buttons = []
+        for toy in toys:
+            label = f"{toy.name} ({toy.toy_id})"
+            buttons.append(
+                [
+                    InlineKeyboardButton(
+                        f"✅ {label[:30]}", callback_data=f"ret_toy:{toy.toy_id}"
+                    )
+                ]
+            )
+        buttons.append([InlineKeyboardButton("❌ 취소", callback_data="ret_toy_cancel")])
+        await msg.reply_text(
+            "✅ <b>반납 완료할 물품을 선택하세요:</b>",
+            reply_markup=InlineKeyboardMarkup(buttons),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    toy_id = args[0].strip().upper()
+    toys = await STORE.get_borrowed_toys(chat.id)
+    toy = next((t for t in toys if t.toy_id == toy_id), None)
+    success = await STORE.remove_borrowed_toy(chat.id, toy_id)
+    if success:
+        name = toy.name if toy else toy_id
+        await msg.reply_text(
+            f"✅ <b>{html.escape(name)}</b> (<code>{html.escape(toy_id)}</code>) 반납 완료로 처리했습니다.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=MAIN_KEYBOARD,
+        )
+    else:
+        await msg.reply_text(
+            f"⚠️ <code>{html.escape(toy_id)}</code>는 빌린 장난감 목록에 없습니다.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=MAIN_KEYBOARD,
+        )
+
+
 async def handle_toy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if not query or not query.message:
         return
 
     data = query.data or ""
+    if data == "ret_toy_cancel":
+        await query.answer("반납 처리를 취소했습니다.")
+        await query.edit_message_text("❌ 반납 처리가 취소되었습니다.")
+        return
+
+    if data.startswith("ret_toy:"):
+        toy_id = data.split(":", 1)[1].strip().upper()
+        chat_id = query.message.chat_id
+        toys = await STORE.get_borrowed_toys(chat_id)
+        toy_name = next((t.name for t in toys if t.toy_id == toy_id), toy_id)
+
+        success = await STORE.remove_borrowed_toy(chat_id, toy_id)
+        if success:
+            await query.answer(f"{toy_name} 반납 완료")
+            await query.edit_message_text(
+                f"✅ <b>{html.escape(toy_name)}</b> (<code>{html.escape(toy_id)}</code>) 반납 완료로 처리했습니다.",
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            await query.answer("이미 반납 처리된 물품입니다.", show_alert=True)
+            await query.edit_message_text(
+                f"⚠️ <code>{html.escape(toy_id)}</code> 물품을 찾을 수 없습니다."
+            )
+        return
+
     if data == "del_toy_cancel":
         await query.answer("삭제를 취소했습니다.")
         await query.edit_message_text("❌ 삭제가 취소되었습니다.")
@@ -961,6 +1355,12 @@ async def handle_korean_commands(update: Update, context: ContextTypes.DEFAULT_T
         await cmd_status(update, context)
     elif cmd in ("주기", "간격"):
         await cmd_interval(update, context)
+    elif cmd in ("빌림", "대여"):
+        await cmd_borrow(update, context)
+    elif cmd in ("빌린목록", "빌린"):
+        await cmd_borrowed(update, context)
+    elif cmd in ("반납", "반납완료"):
+        await cmd_return(update, context)
     elif cmd in ("도움말", "help", "시작"):
         await cmd_help(update, context)
 
@@ -1041,6 +1441,138 @@ async def monitor_worker(application: Application) -> None:
             await asyncio.sleep(30)
 
 
+async def _process_due_checks(
+    application: Application, today: date, processed: set[tuple[int, str]]
+) -> None:
+    """Run one pass of borrowed-toy checks for ``today``.
+
+    Toys already in ``processed`` are skipped; toys that fail a lookup or send
+    stay unprocessed so the next pass can retry them.
+    """
+    toys = await STORE.get_all_borrowed_toys()
+    for toy in toys:
+        key = (toy.chat_id, toy.toy_id)
+        if key in processed:
+            continue
+
+        try:
+            info = await get_toy_info(toy.toy_id)
+        except Exception as e:
+            logger.error("Borrowed toy lookup failed for %s: %s", toy.toy_id, e)
+            continue
+        if not info:
+            # Retry on the next loop.
+            continue
+
+        # The site says it is rentable again -> treat as returned.
+        if info.is_available:
+            text = (
+                "✅ <b>반납 완료로 확인되었습니다</b>\n\n"
+                f"📦 <b>{html.escape(toy.name)}</b> (<code>{html.escape(toy.toy_id)}</code>)\n"
+                "사이트에서 <b>대여가능</b> 상태로 확인되어 빌린 장난감 목록에서 자동으로 제거했습니다."
+            )
+            try:
+                await application.bot.send_message(
+                    chat_id=toy.chat_id,
+                    text=text,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+            except Exception as e:
+                logger.error(
+                    "Failed to send return notice to chat %d: %s", toy.chat_id, e
+                )
+                continue
+            await STORE.remove_borrowed_toy(toy.chat_id, toy.toy_id)
+            processed.add(key)
+            continue
+
+        site_due: date | None = None
+        if info.return_date:
+            try:
+                site_due = date.fromisoformat(info.return_date)
+            except ValueError:
+                site_due = None
+
+        due_arg = site_due.isoformat() if site_due else toy.due_date
+        changed = await STORE.upsert_borrowed_toy(
+            chat_id=toy.chat_id,
+            toy_id=toy.toy_id,
+            name=info.name,
+            branch=info.branch or "",
+            due_date=due_arg,
+            manual_due=None,
+        )
+        if changed:
+            refreshed = await STORE.get_borrowed_toys(toy.chat_id)
+            toy = next((t for t in refreshed if t.toy_id == toy.toy_id), toy)
+
+        if not toy.due_date:
+            processed.add(key)
+            continue
+        try:
+            due = date.fromisoformat(toy.due_date)
+        except ValueError:
+            processed.add(key)
+            continue
+
+        days_left = (due - today).days
+        stage = _due_stage(days_left)
+        if not stage or stage in toy.notified:
+            processed.add(key)
+            continue
+
+        text = _format_due_reminder(toy, due, today)
+        try:
+            await application.bot.send_message(
+                chat_id=toy.chat_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+        except Exception as e:
+            logger.error(
+                "Failed to send due reminder to chat %d: %s", toy.chat_id, e
+            )
+            continue
+
+        await STORE.mark_borrowed_notified(toy.chat_id, toy.toy_id, stage)
+        processed.add(key)
+
+
+async def due_worker(application: Application) -> None:
+    """Check borrowed toys daily and send return-date reminders.
+
+    Runs every few minutes, but only acts after ``DUE_NOTIFY_HOUR``. Each toy is
+    processed at most once per day; failed lookups or sends are retried on the
+    next loop until they succeed.
+    """
+    logger.info("Borrowed-toy reminder worker started.")
+    processed_day: date | None = None
+    processed: set[tuple[int, str]] = set()
+
+    while True:
+        try:
+            now = datetime.now()
+            today = now.date()
+            if processed_day != today:
+                processed_day = today
+                processed.clear()
+
+            if now.hour < DUE_NOTIFY_HOUR:
+                await asyncio.sleep(DUE_CHECK_INTERVAL_SECONDS)
+                continue
+
+            await _process_due_checks(application, today, processed)
+            await asyncio.sleep(DUE_CHECK_INTERVAL_SECONDS)
+        except asyncio.CancelledError:
+            logger.info("Borrowed-toy reminder worker cancelled.")
+            break
+        except Exception as e:
+            logger.error("Unexpected error in due worker: %s", e, exc_info=True)
+            await asyncio.sleep(60)
+
+
 async def post_init(application: Application) -> None:
     """Initialize background tasks and bot commands after application is built."""
     commands = [
@@ -1050,6 +1582,9 @@ async def post_init(application: Application) -> None:
         BotCommand("search", "장난감 검색"),
         BotCommand("interval", "감시 주기 확인 및 변경"),
         BotCommand("del", "물품 삭제"),
+        BotCommand("borrow", "빌린 장난감 등록"),
+        BotCommand("borrowed", "빌린 장난감 목록"),
+        BotCommand("return", "반납 완료 처리"),
     ]
     try:
         await application.bot.set_my_commands(commands)
@@ -1060,12 +1595,15 @@ async def post_init(application: Application) -> None:
 
     loop = asyncio.get_running_loop()
     application.bot_data["monitor_task"] = loop.create_task(monitor_worker(application))
+    application.bot_data["due_task"] = loop.create_task(due_worker(application))
 
 
 async def post_shutdown(application: Application) -> None:
     """Cancel background tasks during shutdown."""
-    task = application.bot_data.get("monitor_task")
-    if task:
+    for name in ("monitor_task", "due_task"):
+        task = application.bot_data.get(name)
+        if not task:
+            continue
         task.cancel()
         try:
             await task
@@ -1096,6 +1634,9 @@ def main() -> None:
     app.add_handler(CommandHandler(["list"], cmd_list))
     app.add_handler(CommandHandler(["status", "check"], cmd_status))
     app.add_handler(CommandHandler(["interval"], cmd_interval))
+    app.add_handler(CommandHandler(["borrow"], cmd_borrow))
+    app.add_handler(CommandHandler(["borrowed"], cmd_borrowed))
+    app.add_handler(CommandHandler(["return"], cmd_return))
     app.add_handler(CallbackQueryHandler(handle_search_page, pattern=r"^sp:"))
     app.add_handler(CallbackQueryHandler(handle_detail, pattern=r"^dt:"))
     app.add_handler(CallbackQueryHandler(handle_toy_callback))

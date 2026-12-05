@@ -22,6 +22,23 @@ class MonitoredToy:
     created_at: str
 
 
+@dataclass
+class BorrowedToy:
+    chat_id: int
+    toy_id: str
+    name: str
+    branch: Optional[str]
+    due_date: Optional[str]
+    due_manual: bool
+    notified_stages: str
+    created_at: str
+    updated_at: str
+
+    @property
+    def notified(self) -> set[str]:
+        return {stage for stage in (self.notified_stages or "").split(",") if stage}
+
+
 class ToyStore:
     def __init__(self, db_path: Path) -> None:
         self._path = db_path
@@ -65,6 +82,28 @@ class ToyStore:
                     )
                     """
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS borrowed_toys (
+                        chat_id INTEGER NOT NULL,
+                        toy_id TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        branch TEXT,
+                        due_date TEXT,
+                        due_manual INTEGER NOT NULL DEFAULT 0,
+                        notified_stages TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+                        updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+                        PRIMARY KEY (chat_id, toy_id)
+                    )
+                    """
+                )
+                try:
+                    conn.execute(
+                        "ALTER TABLE borrowed_toys ADD COLUMN due_manual INTEGER NOT NULL DEFAULT 0"
+                    )
+                except sqlite3.OperationalError:
+                    pass
                 conn.commit()
             finally:
                 conn.close()
@@ -263,5 +302,202 @@ class ToyStore:
                     (chat_id, minutes),
                 )
                 conn.commit()
+            finally:
+                conn.close()
+
+    # ------------------------------------------------------------------
+    # Borrowed toys / return due dates
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_borrowed(row: sqlite3.Row) -> BorrowedToy:
+        return BorrowedToy(
+            chat_id=row["chat_id"],
+            toy_id=row["toy_id"],
+            name=row["name"],
+            branch=row["branch"] or "",
+            due_date=row["due_date"],
+            due_manual=bool(row["due_manual"]),
+            notified_stages=row["notified_stages"] or "",
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    async def upsert_borrowed_toy(
+        self,
+        chat_id: int,
+        toy_id: str,
+        name: str,
+        branch: str,
+        due_date: Optional[str],
+        manual_due: Optional[bool] = None,
+    ) -> bool:
+        """Insert or update a borrowed toy.
+
+        ``manual_due`` controls where the due date comes from:
+        - ``True``: a user-specified date, which is never overwritten by the site.
+        - ``False``: a date read from the site.
+        - ``None``: refresh; keep a manual date, otherwise use ``due_date``.
+
+        Returns True when the due date changed.
+        """
+        return await asyncio.to_thread(
+            self._upsert_borrowed_toy_sync,
+            chat_id,
+            toy_id.upper(),
+            name,
+            branch,
+            due_date,
+            manual_due,
+        )
+
+    def _upsert_borrowed_toy_sync(
+        self,
+        chat_id: int,
+        toy_id: str,
+        name: str,
+        branch: str,
+        due_date: Optional[str],
+        manual_due: Optional[bool],
+    ) -> bool:
+        due_date = due_date or None
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT due_date, due_manual, notified_stages FROM borrowed_toys WHERE chat_id = ? AND toy_id = ?",
+                    (chat_id, toy_id),
+                ).fetchone()
+                if row is None:
+                    conn.execute(
+                        """
+                        INSERT INTO borrowed_toys
+                            (chat_id, toy_id, name, branch, due_date, due_manual)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (chat_id, toy_id, name, branch, due_date, 1 if manual_due else 0),
+                    )
+                    changed = True
+                else:
+                    was_manual = bool(row["due_manual"])
+                    if manual_due is True:
+                        effective_due = due_date
+                        is_manual = True
+                    elif manual_due is False:
+                        effective_due = due_date
+                        is_manual = False
+                    else:
+                        effective_due = row["due_date"] if was_manual else due_date
+                        is_manual = was_manual
+                    changed = (row["due_date"] or "") != (effective_due or "")
+                    stages = "" if changed else (row["notified_stages"] or "")
+                    conn.execute(
+                        """
+                        UPDATE borrowed_toys
+                        SET name = ?, branch = ?, due_date = ?, due_manual = ?, notified_stages = ?,
+                            updated_at = datetime('now', 'localtime')
+                        WHERE chat_id = ? AND toy_id = ?
+                        """,
+                        (
+                            name,
+                            branch,
+                            effective_due,
+                            1 if is_manual else 0,
+                            stages,
+                            chat_id,
+                            toy_id,
+                        ),
+                    )
+                conn.commit()
+                return changed
+            finally:
+                conn.close()
+
+    async def get_borrowed_toys(self, chat_id: int) -> list[BorrowedToy]:
+        return await asyncio.to_thread(self._get_borrowed_toys_sync, chat_id)
+
+    def _get_borrowed_toys_sync(self, chat_id: int) -> list[BorrowedToy]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT chat_id, toy_id, name, branch, due_date, due_manual, notified_stages,
+                           created_at, updated_at
+                    FROM borrowed_toys
+                    WHERE chat_id = ?
+                    ORDER BY due_date IS NULL, due_date ASC, created_at ASC
+                    """,
+                    (chat_id,),
+                ).fetchall()
+                return [self._row_to_borrowed(row) for row in rows]
+            finally:
+                conn.close()
+
+    async def get_all_borrowed_toys(self) -> list[BorrowedToy]:
+        return await asyncio.to_thread(self._get_all_borrowed_toys_sync)
+
+    def _get_all_borrowed_toys_sync(self) -> list[BorrowedToy]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT chat_id, toy_id, name, branch, due_date, due_manual, notified_stages,
+                           created_at, updated_at
+                    FROM borrowed_toys
+                    ORDER BY chat_id, due_date IS NULL, due_date ASC, created_at ASC
+                    """
+                ).fetchall()
+                return [self._row_to_borrowed(row) for row in rows]
+            finally:
+                conn.close()
+
+    async def remove_borrowed_toy(self, chat_id: int, toy_id: str) -> bool:
+        return await asyncio.to_thread(self._remove_borrowed_toy_sync, chat_id, toy_id.upper())
+
+    def _remove_borrowed_toy_sync(self, chat_id: int, toy_id: str) -> bool:
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "DELETE FROM borrowed_toys WHERE chat_id = ? AND toy_id = ?",
+                    (chat_id, toy_id),
+                )
+                conn.commit()
+                return cur.rowcount > 0
+            finally:
+                conn.close()
+
+    async def mark_borrowed_notified(self, chat_id: int, toy_id: str, stage: str) -> bool:
+        """Record that a reminder stage was sent. Returns True when newly added."""
+        return await asyncio.to_thread(
+            self._mark_borrowed_notified_sync, chat_id, toy_id.upper(), stage
+        )
+
+    def _mark_borrowed_notified_sync(self, chat_id: int, toy_id: str, stage: str) -> bool:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT notified_stages FROM borrowed_toys WHERE chat_id = ? AND toy_id = ?",
+                    (chat_id, toy_id),
+                ).fetchone()
+                if row is None:
+                    return False
+                stages = {s for s in (row["notified_stages"] or "").split(",") if s}
+                if stage in stages:
+                    return False
+                stages.add(stage)
+                conn.execute(
+                    """
+                    UPDATE borrowed_toys
+                    SET notified_stages = ?, updated_at = datetime('now', 'localtime')
+                    WHERE chat_id = ? AND toy_id = ?
+                    """,
+                    (",".join(sorted(stages)), chat_id, toy_id),
+                )
+                conn.commit()
+                return True
             finally:
                 conn.close()
