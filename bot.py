@@ -109,6 +109,10 @@ CHILDROOM_RESERVATION_URL = (
 # post_init(); BOT_USERNAME can also be supplied through the environment.
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "").strip().lstrip("@")
 
+# Token used for detail links that must outlive a search session (borrowed list,
+# borrow-search candidates). ``pub`` can never collide with secrets.token_hex().
+PUBLIC_DETAIL_TOKEN = "pub"
+
 
 def _set_bot_username(username: str | None) -> None:
     """Store the bot username used for detail deep links."""
@@ -253,27 +257,78 @@ def _days_left_text(due: date, today: date) -> str:
     return f"D+{-days}"
 
 
-def _format_borrowed_list(toys: list[BorrowedToy], today: date) -> str:
-    lines = [f"📚 <b>빌린 장난감</b> ({len(toys)}개)\n"]
-    for index, toy in enumerate(toys, start=1):
-        branch = f" · 🏠 <b>{html.escape(toy.branch)}</b>" if toy.branch else ""
-        lines.append(
-            f"{index}. <b>{html.escape(toy.name)}</b> (<code>{html.escape(toy.toy_id)}</code>){branch}"
-        )
-        if toy.due_date:
-            try:
-                due = date.fromisoformat(toy.due_date)
-            except ValueError:
-                lines.append(f"   📅 반납일: {html.escape(toy.due_date)}")
-            else:
-                manual = " · 직접 지정" if toy.due_manual else ""
-                lines.append(
-                    f"   📅 반납일: {_format_due_date(due)} · <b>{_days_left_text(due, today)}</b>{manual}"
-                )
+# Telegram caps a message at 4096 characters; keep a margin for the footer.
+BORROWED_MESSAGE_LIMIT = 3800
+BORROWED_LIST_FOOTER = (
+    "\n\n💡 <b>📄 상세</b>를 누르면 사진·정보가 봇 1:1 채팅으로 도착합니다.\n"
+    "🔁 <code>/반납 고유번호</code> 코드를 눌러 복사한 뒤 그대로 보내면 반납 완료 처리됩니다."
+)
+BORROWED_LIST_FOOTER_PLAIN = (
+    "\n\n🔁 <code>/반납 고유번호</code> 코드를 눌러 복사한 뒤 그대로 보내면 반납 완료 처리됩니다."
+)
+
+
+def _borrowed_footer() -> str:
+    return BORROWED_LIST_FOOTER if BOT_USERNAME else BORROWED_LIST_FOOTER_PLAIN
+
+
+def _format_borrowed_item(index: int, toy: BorrowedToy, today: date) -> str:
+    branch = f" · 🏠 <b>{html.escape(toy.branch)}</b>" if toy.branch else ""
+    detail_url = _detail_url(PUBLIC_DETAIL_TOKEN, toy.toy_id)
+    detail_tag = (
+        f' · <a href="{html.escape(detail_url)}">📄 상세</a>' if detail_url else ""
+    )
+    lines = [
+        f"{index}. <b>{html.escape(toy.name)}</b> (<code>{html.escape(toy.toy_id)}</code>){branch}{detail_tag}"
+    ]
+    if toy.due_date:
+        try:
+            due = date.fromisoformat(toy.due_date)
+        except ValueError:
+            lines.append(f"   📅 반납일: {html.escape(toy.due_date)}")
         else:
-            lines.append("   📅 반납일: 미정")
-    lines.append("\n💡 반납 완료: <code>/반납 &lt;고유번호&gt;</code>")
+            manual = " · 직접 지정" if toy.due_manual else ""
+            lines.append(
+                f"   📅 반납일: {_format_due_date(due)} · <b>{_days_left_text(due, today)}</b>{manual}"
+            )
+    else:
+        lines.append("   📅 반납일: 미정")
+    lines.append(f"   🔁 <code>/반납 {html.escape(toy.toy_id)}</code>")
     return "\n".join(lines)
+
+
+def _borrowed_list_pages(toys: list[BorrowedToy], today: date) -> list[str]:
+    """Split the borrowed list into messages that stay under Telegram's cap."""
+    footer = _borrowed_footer()
+    blocks = [
+        _format_borrowed_item(index, toy, today)
+        for index, toy in enumerate(toys, start=1)
+    ]
+    chunks: list[str] = []
+    current = ""
+    for block in blocks:
+        candidate = f"{current}\n\n{block}" if current else block
+        if current and len(candidate) + len(footer) + 80 > BORROWED_MESSAGE_LIMIT:
+            chunks.append(current)
+            current = block
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+
+    pages: list[str] = []
+    for index, chunk in enumerate(chunks, start=1):
+        if len(chunks) == 1:
+            header = f"📚 <b>빌린 장난감</b> ({len(toys)}개)"
+        else:
+            header = (
+                f"📚 <b>빌린 장난감</b> ({len(toys)}개 · {index}/{len(chunks)})"
+            )
+        text = f"{header}\n\n{chunk}"
+        if index == len(chunks):
+            text += footer
+        pages.append(text)
+    return pages
 
 
 def _format_due_reminder(toy: BorrowedToy, due: date, today: date) -> str:
@@ -682,13 +737,17 @@ async def _handle_detail_deeplink(update: Update, payload: str) -> bool:
     if not msg:
         return False
 
-    _purge_search_sessions()
-    if token not in SEARCH_SESSIONS:
-        await msg.reply_text(
-            "⌛ 검색 결과가 만료되었습니다. <code>/검색 &lt;물품명&gt;</code>을 다시 실행해주세요.",
-            parse_mode=ParseMode.HTML,
-        )
-        return True
+    # Search-result links are tied to a short-lived session; public links
+    # (borrowed list, borrow-search candidates) must keep working, so they skip
+    # the session check.
+    if token != PUBLIC_DETAIL_TOKEN:
+        _purge_search_sessions()
+        if token not in SEARCH_SESSIONS:
+            await msg.reply_text(
+                "⌛ 검색 결과가 만료되었습니다. <code>/검색 &lt;물품명&gt;</code>을 다시 실행해주세요.",
+                parse_mode=ParseMode.HTML,
+            )
+            return True
 
     toy_id = _decode_deeplink_toy_id(encoded_toy_id).strip().upper()
     if not toy_id:
@@ -1297,10 +1356,20 @@ async def cmd_borrow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             for i, r in enumerate(results[:10], start=1):
                 status_emoji = "🟢" if r.is_available else "🔴"
                 branch_tag = f" | 🏠 <b>{html.escape(r.branch)}</b>" if r.branch else ""
+                detail_url = _detail_url(PUBLIC_DETAIL_TOKEN, r.toy_id)
+                detail_tag = (
+                    f' · <a href="{html.escape(detail_url)}">📄 상세</a>'
+                    if detail_url
+                    else ""
+                )
                 lines.append(
-                    f"{i}. <b>{html.escape(r.name)}</b> (<code>{html.escape(r.toy_id)}</code>){branch_tag}\n"
+                    f"{i}. <b>{html.escape(r.name)}</b> (<code>{html.escape(r.toy_id)}</code>){branch_tag}{detail_tag}\n"
                     f"   상태: {status_emoji} {html.escape(r.status)}\n"
                     f"   👉 <code>/빌림 {html.escape(r.toy_id)}{date_suffix}</code>\n"
+                )
+            if BOT_USERNAME:
+                lines.append(
+                    "<i>💡 📄 상세를 누르면 사진·정보가 봇 1:1 채팅으로 도착합니다.</i>"
                 )
             if len(results) > 10:
                 lines.append("<i>(상위 10건만 표시됩니다. 더 정확한 물품명을 입력해주세요)</i>")
@@ -1366,12 +1435,15 @@ async def cmd_borrowed(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
         return
 
-    await msg.reply_text(
-        _format_borrowed_list(toys, date.today()),
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
-        reply_markup=MAIN_KEYBOARD,
-    )
+    today = date.today()
+    pages = _borrowed_list_pages(toys, today)
+    for index, text in enumerate(pages):
+        await msg.reply_text(
+            text,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=MAIN_KEYBOARD if index == len(pages) - 1 else None,
+        )
 
 
 async def cmd_return(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

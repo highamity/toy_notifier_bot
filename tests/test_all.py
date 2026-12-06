@@ -457,6 +457,44 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         finally:
             bot.BOT_USERNAME = original
 
+    def test_public_detail_url_uses_stateless_token(self):
+        original = bot.BOT_USERNAME
+        try:
+            bot.BOT_USERNAME = "my_bot"
+            self.assertEqual(
+                bot._detail_url(bot.PUBLIC_DETAIL_TOKEN, "JR02269"),
+                "https://t.me/my_bot?start=d_pub_SlIwMjI2OQ",
+            )
+        finally:
+            bot.BOT_USERNAME = original
+
+    async def test_start_public_deep_link_works_without_session(self):
+        info = ToyInfo(
+            toy_id="JR02269",
+            name="아가보행기1",
+            is_available=False,
+            status_text="대여중",
+            branch="명륜점",
+            image_url="https://example.com/toy.jpg",
+        )
+        bot.DETAIL_CACHE.clear()
+        bot.SEARCH_SESSIONS.pop(bot.PUBLIC_DETAIL_TOKEN, None)
+
+        update = MagicMock()
+        update.effective_message.reply_photo = AsyncMock()
+        update.effective_message.reply_text = AsyncMock()
+        context = MagicMock()
+        context.args = ["d_pub_SlIwMjI2OQ"]
+
+        with patch.object(bot, "get_toy_info", AsyncMock(return_value=info)), patch.object(
+            bot, "fetch_toy_image", AsyncMock(return_value=b"image-bytes")
+        ):
+            await cmd_start(update, context)
+
+        update.effective_message.reply_photo.assert_awaited()
+        caption = update.effective_message.reply_photo.call_args.kwargs["caption"]
+        self.assertIn("아가보행기1", caption)
+
     # ------------------------------------------------------------------
     # Plain-text auto search (1:1 chats)
     # ------------------------------------------------------------------
@@ -681,12 +719,62 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         text = update.effective_message.reply_text.call_args[0][0]
         self.assertIn("아가보행기1", text)
         self.assertIn("반납일", text)
+        self.assertIn("<code>/반납 JR02269</code>", text)
+        self.assertIn("📄 상세", text)
+        self.assertIn("start=d_pub_", text)
 
         # Return.
         context.args = ["JR02269"]
         update.effective_message.text = "/반납 JR02269"
         await bot.cmd_return(update, context)
         self.assertEqual(await self.store.get_borrowed_toys(chat_id), [])
+
+    async def test_borrow_candidates_show_detail_link(self):
+        chat_id = 6677
+        update = MagicMock()
+        update.effective_chat.id = chat_id
+        update.effective_message.text = "/빌림 보행기"
+        update.effective_message.reply_text = AsyncMock()
+        context = MagicMock()
+        context.args = ["보행기"]
+
+        results = [
+            ToySearchResult("JR10", "보행기A", "대여중", False, "명륜점"),
+            ToySearchResult("JR11", "보행기B", "대여중", False, "창신점"),
+        ]
+        with patch.object(bot, "get_toy_info", AsyncMock(return_value=None)), patch.object(
+            bot, "search_toys", AsyncMock(return_value=results)
+        ):
+            await bot.cmd_borrow(update, context)
+
+        text = update.effective_message.reply_text.call_args[0][0]
+        self.assertIn("📄 상세", text)
+        self.assertIn("start=d_pub_", text)
+        self.assertIn("<code>/빌림 JR10</code>", text)
+
+    def test_borrowed_list_pages_split_long_lists(self):
+        from storage import BorrowedToy
+
+        toys = [
+            BorrowedToy(
+                chat_id=1,
+                toy_id=f"JR{i:05d}",
+                name=f"장난감{i}",
+                branch="명륜점",
+                due_date="2026-12-10",
+                due_manual=False,
+                notified_stages="",
+                created_at="2026-12-01",
+                updated_at="2026-12-01",
+            )
+            for i in range(80)
+        ]
+        pages = bot._borrowed_list_pages(toys, date(2026, 12, 6))
+        self.assertGreater(len(pages), 1)
+        self.assertTrue(all(len(page) <= 4096 for page in pages))
+        self.assertIn(f"1/{len(pages)}", pages[0])
+        self.assertIn(f"{len(pages)}/{len(pages)}", pages[-1])
+        self.assertIn("/반납 JR00000", pages[0])
 
     async def test_korean_borrow_routing(self):
         chat_id = 6060
