@@ -51,6 +51,8 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         self._orig_username = bot.BOT_USERNAME
         bot.BOT_USERNAME = "test_bot"
         bot.LAST_AUTO_SEARCH.clear()
+        bot.INFO_CACHE.clear()
+        bot.BORROWED_LOCKS.clear()
 
     async def asyncTearDown(self):
         bot.STORE = self._orig_store
@@ -712,11 +714,14 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(toy.due_date, "2026-10-05")
         self.assertTrue(toy.due_manual)
 
-        # List.
+        # List (refreshes from the site first and edits the notice message).
         context.args = []
         update.effective_message.text = "/빌린목록"
-        await bot.cmd_borrowed(update, context)
-        text = update.effective_message.reply_text.call_args[0][0]
+        notice = AsyncMock()
+        update.effective_message.reply_text.return_value = notice
+        with patch.object(bot, "get_toy_info", AsyncMock(return_value=info)):
+            await bot.cmd_borrowed(update, context)
+        text = notice.edit_text.call_args[0][0]
         self.assertIn("아가보행기1", text)
         self.assertIn("반납일", text)
         self.assertIn("<code>/반납 JR02269</code>", text)
@@ -751,6 +756,62 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         self.assertIn("📄 상세", text)
         self.assertIn("start=d_pub_", text)
         self.assertIn("<code>/빌림 JR10</code>", text)
+
+    async def test_borrowed_list_refreshes_and_drops_returned(self):
+        chat_id = 5151
+        await self.store.upsert_borrowed_toy(
+            chat_id, "JR02269", "아가보행기1", "명륜점", "2026-09-29", manual_due=True
+        )
+        info = ToyInfo(
+            toy_id="JR02269",
+            name="아가보행기1",
+            is_available=True,
+            status_text="대여가능",
+        )
+        update = MagicMock()
+        update.effective_chat.id = chat_id
+        update.effective_message.text = "/빌린목록"
+        notice = AsyncMock()
+        update.effective_message.reply_text = AsyncMock(return_value=notice)
+        context = MagicMock()
+        context.args = []
+
+        with patch.object(bot, "get_toy_info", AsyncMock(return_value=info)) as lookup:
+            await bot.cmd_borrowed(update, context)
+
+        lookup.assert_awaited_once()
+        self.assertEqual(await self.store.get_borrowed_toys(chat_id), [])
+        text = notice.edit_text.call_args[0][0]
+        self.assertIn("반납 완료로 확인되어 제외", text)
+        self.assertIn("빌린 장난감이 없습니다", text)
+
+    async def test_borrowed_list_refresh_updates_due_date(self):
+        chat_id = 5152
+        await self.store.upsert_borrowed_toy(
+            chat_id, "JR02269", "아가보행기1", "명륜점", "2026-09-29", manual_due=False
+        )
+        info = ToyInfo(
+            toy_id="JR02269",
+            name="아가보행기1",
+            is_available=False,
+            status_text="대여중 (2026-10-02 반납예정)",
+            return_date="2026-10-02",
+        )
+        update = MagicMock()
+        update.effective_chat.id = chat_id
+        update.effective_message.text = "/빌린목록"
+        notice = AsyncMock()
+        update.effective_message.reply_text = AsyncMock(return_value=notice)
+        context = MagicMock()
+        context.args = []
+
+        with patch.object(bot, "get_toy_info", AsyncMock(return_value=info)):
+            await bot.cmd_borrowed(update, context)
+
+        toy = (await self.store.get_borrowed_toys(chat_id))[0]
+        self.assertEqual(toy.due_date, "2026-10-02")
+        self.assertFalse(toy.due_manual)
+        self.assertIn("2026-10-02", notice.edit_text.call_args[0][0])
 
     def test_borrowed_list_pages_split_long_lists(self):
         from storage import BorrowedToy
@@ -827,26 +888,16 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         last_text = update.effective_message.reply_text.call_args[0][0]
         self.assertIn("대여중", last_text)
 
-    async def test_process_due_checks_sends_each_stage_once(self):
+    async def test_send_due_reminders_sends_each_stage_once(self):
         chat_id = 7788
         await self.store.upsert_borrowed_toy(
             chat_id, "JR02269", "아가보행기1", "명륜점", "2026-09-29", manual_due=True
         )
-        info = ToyInfo(
-            toy_id="JR02269",
-            name="아가보행기1",
-            branch="명륜점",
-            is_available=False,
-            status_text="대여중 (2026-09-29 반납예정)",
-            return_date="2026-09-29",
-        )
         application = MagicMock()
         application.bot.send_message = AsyncMock()
-        processed: set[tuple[int, str]] = set()
 
-        with patch.object(bot, "get_toy_info", AsyncMock(return_value=info)):
-            await bot._process_due_checks(application, date(2026, 9, 22), processed)
-            await bot._process_due_checks(application, date(2026, 9, 22), processed)
+        await bot._send_due_reminders(application, date(2026, 9, 22))
+        await bot._send_due_reminders(application, date(2026, 9, 22))
 
         self.assertEqual(application.bot.send_message.await_count, 1)
         text = application.bot.send_message.call_args.kwargs["text"]
@@ -856,12 +907,24 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
 
         # D-6 is not a reminder day.
         application.bot.send_message.reset_mock()
-        processed.clear()
-        with patch.object(bot, "get_toy_info", AsyncMock(return_value=info)):
-            await bot._process_due_checks(application, date(2026, 9, 23), processed)
+        await bot._send_due_reminders(application, date(2026, 9, 23))
         application.bot.send_message.assert_not_awaited()
 
-    async def test_process_due_checks_auto_removes_available(self):
+    async def test_send_due_reminders_does_not_hit_the_site(self):
+        chat_id = 7789
+        await self.store.upsert_borrowed_toy(
+            chat_id, "JR02269", "아가보행기1", "명륜점", "2026-09-29", manual_due=True
+        )
+        application = MagicMock()
+        application.bot.send_message = AsyncMock()
+
+        with patch.object(bot, "get_toy_info", AsyncMock(return_value=None)) as lookup:
+            await bot._send_due_reminders(application, date(2026, 9, 22))
+
+        lookup.assert_not_awaited()
+        application.bot.send_message.assert_awaited()
+
+    async def test_check_borrowed_toys_auto_removes_available(self):
         chat_id = 8899
         await self.store.upsert_borrowed_toy(
             chat_id, "JR02269", "아가보행기1", "명륜점", "2026-09-29", manual_due=True
@@ -877,27 +940,71 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         application = MagicMock()
         application.bot.send_message = AsyncMock()
 
-        with patch.object(bot, "get_toy_info", AsyncMock(return_value=info)):
-            await bot._process_due_checks(application, date(2026, 9, 25), set())
+        await bot._check_borrowed_toys(application, chat_id, {"JR02269": info})
 
         self.assertEqual(await self.store.get_borrowed_toys(chat_id), [])
         self.assertIn("반납 완료", application.bot.send_message.call_args.kwargs["text"])
 
-    async def test_process_due_checks_retries_failed_lookup(self):
+    async def test_check_borrowed_toys_keeps_toy_on_lookup_failure(self):
         chat_id = 9900
         await self.store.upsert_borrowed_toy(
             chat_id, "JR02269", "아가보행기1", "명륜점", "2026-09-29", manual_due=True
         )
         application = MagicMock()
         application.bot.send_message = AsyncMock()
-        processed: set[tuple[int, str]] = set()
 
-        with patch.object(bot, "get_toy_info", AsyncMock(return_value=None)):
-            await bot._process_due_checks(application, date(2026, 9, 29), processed)
+        await bot._check_borrowed_toys(application, chat_id, {"JR02269": None})
 
-        self.assertNotIn((chat_id, "JR02269"), processed)
         self.assertEqual(len(await self.store.get_borrowed_toys(chat_id)), 1)
         application.bot.send_message.assert_not_awaited()
+
+    async def test_check_pass_dedupes_shared_toy_across_chats(self):
+        info = ToyInfo(
+            toy_id="JR02269",
+            name="아가보행기1",
+            is_available=True,
+            status_text="대여가능",
+        )
+        for chat_id in (1001, 1002):
+            await self.store.upsert_borrowed_toy(
+                chat_id,
+                "JR02269",
+                "아가보행기1",
+                "명륜점",
+                "2026-09-29",
+                manual_due=True,
+            )
+        application = MagicMock()
+        application.bot.send_message = AsyncMock()
+
+        with patch.object(
+            bot, "get_toy_info", AsyncMock(return_value=info)
+        ) as lookup:
+            await bot._run_check_pass(application, {})
+
+        self.assertEqual(lookup.await_count, 1)
+        self.assertEqual(application.bot.send_message.await_count, 2)
+        self.assertEqual(await self.store.get_borrowed_toys(1001), [])
+        self.assertEqual(await self.store.get_borrowed_toys(1002), [])
+
+    async def test_check_pass_respects_chat_interval(self):
+        chat_id = 1003
+        await self.store.upsert_borrowed_toy(
+            chat_id, "JR02269", "아가보행기1", "명륜점", "2026-09-29", manual_due=True
+        )
+        await self.store.set_interval(chat_id, 60)
+        application = MagicMock()
+        application.bot.send_message = AsyncMock()
+        last_run: dict[int, float] = {}
+
+        with patch.object(
+            bot, "get_toy_info", AsyncMock(return_value=None)
+        ) as lookup:
+            await bot._run_check_pass(application, last_run)
+            self.assertEqual(lookup.await_count, 1)
+            await bot._run_check_pass(application, last_run)
+
+        self.assertEqual(lookup.await_count, 1)
 
     # ------------------------------------------------------------------
     # Branch filters

@@ -1436,13 +1436,49 @@ async def cmd_borrowed(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     today = date.today()
-    pages = _borrowed_list_pages(toys, today)
-    for index, text in enumerate(pages):
+    notice = await msg.reply_text("🔄 빌린 장난감 상태를 확인 중입니다...")
+    try:
+        remaining, returned = await _refresh_borrowed_toys(chat.id, toys)
+    except Exception as e:
+        logger.error("Failed to refresh borrowed toys for chat %d: %s", chat.id, e)
+        remaining, returned = toys, []
+
+    notes = [
+        f"✅ 반납 완료로 확인되어 제외: <b>{html.escape(toy.name)}</b> "
+        f"(<code>{html.escape(toy.toy_id)}</code>)"
+        for toy in returned
+    ]
+    if remaining:
+        pages = _borrowed_list_pages(remaining, today)
+    else:
+        pages = [
+            "📚 현재 등록된 빌린 장난감이 없습니다.\n\n"
+            "<code>/빌림 &lt;고유번호&gt;</code> 명령어로 등록해보세요!"
+        ]
+
+    first = ("\n".join(notes) + "\n\n" if notes else "") + pages[0]
+    try:
+        await notice.edit_text(
+            first,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=MAIN_KEYBOARD if len(pages) == 1 else None,
+        )
+    except Exception as e:
+        logger.warning("Failed to edit borrowed list message: %s", e)
+        await msg.reply_text(
+            first,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=MAIN_KEYBOARD if len(pages) == 1 else None,
+        )
+
+    for index, text in enumerate(pages[1:], start=2):
         await msg.reply_text(
             text,
             parse_mode=ParseMode.HTML,
             disable_web_page_preview=True,
-            reply_markup=MAIN_KEYBOARD if index == len(pages) - 1 else None,
+            reply_markup=MAIN_KEYBOARD if index == len(pages) else None,
         )
 
 
@@ -1979,72 +2015,241 @@ async def handle_korean_commands(update: Update, context: ContextTypes.DEFAULT_T
         await cmd_help(update, context)
 
 
+# ---------------------------------------------------------------------------
+# Background checks: monitored toys and borrowed-toy return detection
+# ---------------------------------------------------------------------------
+
+INFO_CACHE_TTL_SECONDS = 5
+INFO_FETCH_CONCURRENCY = 4
+INFO_CACHE_MAX_ENTRIES = 200
+INFO_CACHE: dict[str, tuple[float, ToyInfo | None]] = {}
+BORROWED_LOCKS: dict[int, asyncio.Lock] = {}
+
+
+def _borrowed_lock(chat_id: int) -> asyncio.Lock:
+    """One lock per chat so the worker and /빌린목록 never double-process."""
+    lock = BORROWED_LOCKS.get(chat_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        BORROWED_LOCKS[chat_id] = lock
+    return lock
+
+
+async def _fetch_infos(toy_ids: set[str]) -> dict[str, ToyInfo | None]:
+    """Fetch each unique toy once (no branch lookup) with a tiny result cache."""
+    now = time.monotonic()
+    infos: dict[str, ToyInfo | None] = {}
+    pending: list[str] = []
+    for toy_id in toy_ids:
+        cached = INFO_CACHE.get(toy_id)
+        if cached and now - cached[0] < INFO_CACHE_TTL_SECONDS:
+            infos[toy_id] = cached[1]
+        else:
+            pending.append(toy_id)
+    if not pending:
+        return infos
+
+    semaphore = asyncio.Semaphore(INFO_FETCH_CONCURRENCY)
+
+    async def fetch(toy_id: str) -> tuple[str, ToyInfo | None]:
+        async with semaphore:
+            try:
+                info = await get_toy_info(toy_id, with_branch=False)
+            except Exception as e:
+                logger.error("Toy lookup failed for %s: %s", toy_id, e)
+                return toy_id, None
+        return toy_id, info
+
+    for toy_id, info in await asyncio.gather(*(fetch(toy_id) for toy_id in pending)):
+        infos[toy_id] = info
+        INFO_CACHE[toy_id] = (time.monotonic(), info)
+
+    if len(INFO_CACHE) > INFO_CACHE_MAX_ENTRIES:
+        ordered = sorted(INFO_CACHE.items(), key=lambda item: item[1][0])
+        for toy_id, _ in ordered[: len(INFO_CACHE) - INFO_CACHE_MAX_ENTRIES]:
+            INFO_CACHE.pop(toy_id, None)
+    return infos
+
+
+async def _apply_borrowed_infos(
+    chat_id: int, toys: list[BorrowedToy], infos: dict[str, ToyInfo | None]
+) -> tuple[list[BorrowedToy], list[BorrowedToy]]:
+    """Drop returned toys and refresh the rest. Caller must hold the chat lock."""
+    returned: list[BorrowedToy] = []
+    for toy in toys:
+        info = infos.get(toy.toy_id)
+        if info is None:
+            continue
+        if info.is_available:
+            if await STORE.remove_borrowed_toy(chat_id, toy.toy_id):
+                returned.append(toy)
+            continue
+
+        site_due: date | None = None
+        if info.return_date:
+            try:
+                site_due = date.fromisoformat(info.return_date)
+            except ValueError:
+                site_due = None
+        await STORE.upsert_borrowed_toy(
+            chat_id=chat_id,
+            toy_id=toy.toy_id,
+            name=info.name,
+            branch=info.branch or toy.branch or "",
+            due_date=site_due.isoformat() if site_due else toy.due_date,
+            manual_due=None,
+        )
+
+    remaining = await STORE.get_borrowed_toys(chat_id)
+    return remaining, returned
+
+
+async def _refresh_borrowed_toys(
+    chat_id: int, toys: list[BorrowedToy]
+) -> tuple[list[BorrowedToy], list[BorrowedToy]]:
+    """Refresh a chat's borrowed toys on demand (/빌린목록)."""
+    infos = await _fetch_infos({toy.toy_id for toy in toys})
+    async with _borrowed_lock(chat_id):
+        current = await STORE.get_borrowed_toys(chat_id)
+        return await _apply_borrowed_infos(chat_id, current, infos)
+
+
+async def _check_borrowed_toys(
+    application: Application, chat_id: int, infos: dict[str, ToyInfo | None]
+) -> None:
+    """Auto-remove toys the site reports as rentable again."""
+    async with _borrowed_lock(chat_id):
+        toys = await STORE.get_borrowed_toys(chat_id)
+        if not toys:
+            return
+        missing = {toy.toy_id for toy in toys} - set(infos)
+        if missing:
+            infos.update(await _fetch_infos(missing))
+        _, returned = await _apply_borrowed_infos(chat_id, toys, infos)
+
+    for toy in returned:
+        text = (
+            "✅ <b>반납 완료로 확인되었습니다</b>\n\n"
+            f"📦 <b>{html.escape(toy.name)}</b> (<code>{html.escape(toy.toy_id)}</code>)\n"
+            "사이트에서 <b>대여가능</b> 상태로 확인되어 빌린 장난감 목록에서 자동으로 제거했습니다."
+        )
+        try:
+            await application.bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+        except Exception as e:
+            logger.error("Failed to send return notice to chat %d: %s", chat_id, e)
+
+
+async def _check_monitored_toys(
+    application: Application, chat_id: int, toys: list, infos: dict[str, ToyInfo | None]
+) -> None:
+    """Send availability alerts and store the latest status for one chat."""
+    for toy in toys:
+        info = infos.get(toy.toy_id)
+        if not info:
+            continue
+        try:
+            # Check if became available (was False -> now True)
+            if not toy.is_available and info.is_available:
+                branch = info.branch or toy.branch
+                logger.info(
+                    "TOY AVAILABLE! Chat: %d, Toy: %s (%s)",
+                    chat_id,
+                    toy.toy_id,
+                    toy.name,
+                )
+                branch_header = f" [{html.escape(branch)}]" if branch else ""
+                branch_line = (
+                    f"• <b>지점</b>: 🏠 <b>{html.escape(branch)}</b>\n" if branch else ""
+                )
+                alert_text = (
+                    f"🎉 <b>[대여 가능 알림!]</b>\n\n"
+                    f"기다리시던 <b>{html.escape(info.name)}</b> (<code>{html.escape(info.toy_id)}</code>){branch_header}의 대여가 가능해졌습니다!\n\n"
+                    f"{branch_line}"
+                    f"• <b>현재상태</b>: 🟢 <b>{html.escape(info.status_text)}</b>\n"
+                    f"• 지금 바로 예약 페이지에서 신청하세요!\n\n"
+                    f"🔗 <a href='{RESERVATION_URL}'>장난감 예약 바로가기</a>"
+                )
+                try:
+                    await application.bot.send_message(
+                        chat_id=chat_id,
+                        text=alert_text,
+                        parse_mode=ParseMode.HTML,
+                        disable_web_page_preview=False,
+                    )
+                except Exception as send_err:
+                    logger.error(
+                        "Failed to send alert to chat %d: %s", chat_id, send_err
+                    )
+
+            # Update database with current status
+            await STORE.update_toy_status(
+                chat_id=chat_id,
+                toy_id=info.toy_id,
+                last_status=info.status_text,
+                is_available=info.is_available,
+            )
+        except Exception as toy_err:
+            logger.error("Error checking toy %s: %s", toy.toy_id, toy_err)
+
+
+async def _run_check_pass(
+    application: Application, last_run_per_chat: dict[int, float]
+) -> None:
+    """One pass over chats whose /주기 interval has elapsed."""
+    now = datetime.now().timestamp()
+    groups: dict[int, tuple[list, list]] = {}
+    for toy in await STORE.get_all_toys():
+        groups.setdefault(toy.chat_id, ([], []))[0].append(toy)
+    for toy in await STORE.get_all_borrowed_toys():
+        groups.setdefault(toy.chat_id, ([], []))[1].append(toy)
+
+    due: list[tuple[int, int]] = []
+    for chat_id in groups:
+        interval_min = await STORE.get_interval(chat_id, DEFAULT_INTERVAL_MINUTES)
+        if now - last_run_per_chat.get(chat_id, 0) < interval_min * 60:
+            continue
+        last_run_per_chat[chat_id] = now
+        due.append((chat_id, interval_min))
+
+    if not due:
+        return
+
+    # One lookup per unique toy, shared by every chat in this pass.
+    toy_ids: set[str] = set()
+    for chat_id, _ in due:
+        monitored, borrowed = groups[chat_id]
+        toy_ids.update(toy.toy_id for toy in monitored)
+        toy_ids.update(toy.toy_id for toy in borrowed)
+    infos = await _fetch_infos(toy_ids)
+
+    for chat_id, interval_min in due:
+        monitored, borrowed = groups[chat_id]
+        logger.info(
+            "Checking %d monitored + %d borrowed toys for chat %d (interval: %dm)",
+            len(monitored),
+            len(borrowed),
+            chat_id,
+            interval_min,
+        )
+        if monitored:
+            await _check_monitored_toys(application, chat_id, monitored, infos)
+        if borrowed:
+            await _check_borrowed_toys(application, chat_id, infos)
+
+
 async def monitor_worker(application: Application) -> None:
-    """Background loop checking toy status periodically."""
+    """Check monitored and borrowed toys on each chat's /주기 interval."""
     logger.info("Background monitor worker started.")
     last_run_per_chat: dict[int, float] = {}
 
     while True:
         try:
-            now = datetime.now().timestamp()
-            all_toys = await STORE.get_all_toys()
-
-            if all_toys:
-                # Group toys by chat_id
-                toys_by_chat: dict[int, list] = {}
-                for toy in all_toys:
-                    toys_by_chat.setdefault(toy.chat_id, []).append(toy)
-
-                for chat_id, chat_toys in toys_by_chat.items():
-                    interval_min = await STORE.get_interval(chat_id, DEFAULT_INTERVAL_MINUTES)
-                    interval_sec = interval_min * 60
-
-                    last_run = last_run_per_chat.get(chat_id, 0)
-                    if now - last_run < interval_sec:
-                        continue
-
-                    last_run_per_chat[chat_id] = now
-                    logger.info("Checking %d toys for chat %d (interval: %dm)", len(chat_toys), chat_id, interval_min)
-
-                    for toy in chat_toys:
-                        try:
-                            info = await get_toy_info(toy.toy_id)
-                            if not info:
-                                continue
-
-                            # Check if became available (was False -> now True)
-                            if not toy.is_available and info.is_available:
-                                logger.info("TOY AVAILABLE! Chat: %d, Toy: %s (%s)", chat_id, toy.toy_id, toy.name)
-                                branch_header = f" [{html.escape(info.branch)}]" if info.branch else ""
-                                branch_line = f"• <b>지점</b>: 🏠 <b>{html.escape(info.branch)}</b>\n" if info.branch else ""
-                                alert_text = (
-                                    f"🎉 <b>[대여 가능 알림!]</b>\n\n"
-                                    f"기다리시던 <b>{html.escape(info.name)}</b> (<code>{html.escape(info.toy_id)}</code>){branch_header}의 대여가 가능해졌습니다!\n\n"
-                                    f"{branch_line}"
-                                    f"• <b>현재상태</b>: 🟢 <b>{html.escape(info.status_text)}</b>\n"
-                                    f"• 지금 바로 예약 페이지에서 신청하세요!\n\n"
-                                    f"🔗 <a href='{RESERVATION_URL}'>장난감 예약 바로가기</a>"
-                                )
-                                try:
-                                    await application.bot.send_message(
-                                        chat_id=chat_id,
-                                        text=alert_text,
-                                        parse_mode=ParseMode.HTML,
-                                        disable_web_page_preview=False,
-                                    )
-                                except Exception as send_err:
-                                    logger.error("Failed to send alert to chat %d: %s", chat_id, send_err)
-
-                            # Update database with current status
-                            await STORE.update_toy_status(
-                                chat_id=chat_id,
-                                toy_id=info.toy_id,
-                                last_status=info.status_text,
-                                is_available=info.is_available,
-                            )
-                        except Exception as toy_err:
-                            logger.error("Error checking toy %s: %s", toy.toy_id, toy_err)
-
+            await _run_check_pass(application, last_run_per_chat)
             # Sleep 15 seconds between dispatch checks
             await asyncio.sleep(15)
         except asyncio.CancelledError:
@@ -2055,85 +2260,18 @@ async def monitor_worker(application: Application) -> None:
             await asyncio.sleep(30)
 
 
-async def _process_due_checks(
-    application: Application, today: date, processed: set[tuple[int, str]]
-) -> None:
-    """Run one pass of borrowed-toy checks for ``today``.
-
-    Toys already in ``processed`` are skipped; toys that fail a lookup or send
-    stay unprocessed so the next pass can retry them.
-    """
-    toys = await STORE.get_all_borrowed_toys()
-    for toy in toys:
-        key = (toy.chat_id, toy.toy_id)
-        if key in processed:
-            continue
-
-        try:
-            info = await get_toy_info(toy.toy_id)
-        except Exception as e:
-            logger.error("Borrowed toy lookup failed for %s: %s", toy.toy_id, e)
-            continue
-        if not info:
-            # Retry on the next loop.
-            continue
-
-        # The site says it is rentable again -> treat as returned.
-        if info.is_available:
-            text = (
-                "✅ <b>반납 완료로 확인되었습니다</b>\n\n"
-                f"📦 <b>{html.escape(toy.name)}</b> (<code>{html.escape(toy.toy_id)}</code>)\n"
-                "사이트에서 <b>대여가능</b> 상태로 확인되어 빌린 장난감 목록에서 자동으로 제거했습니다."
-            )
-            try:
-                await application.bot.send_message(
-                    chat_id=toy.chat_id,
-                    text=text,
-                    parse_mode=ParseMode.HTML,
-                    disable_web_page_preview=True,
-                )
-            except Exception as e:
-                logger.error(
-                    "Failed to send return notice to chat %d: %s", toy.chat_id, e
-                )
-                continue
-            await STORE.remove_borrowed_toy(toy.chat_id, toy.toy_id)
-            processed.add(key)
-            continue
-
-        site_due: date | None = None
-        if info.return_date:
-            try:
-                site_due = date.fromisoformat(info.return_date)
-            except ValueError:
-                site_due = None
-
-        due_arg = site_due.isoformat() if site_due else toy.due_date
-        changed = await STORE.upsert_borrowed_toy(
-            chat_id=toy.chat_id,
-            toy_id=toy.toy_id,
-            name=info.name,
-            branch=info.branch or "",
-            due_date=due_arg,
-            manual_due=None,
-        )
-        if changed:
-            refreshed = await STORE.get_borrowed_toys(toy.chat_id)
-            toy = next((t for t in refreshed if t.toy_id == toy.toy_id), toy)
-
+async def _send_due_reminders(application: Application, today: date) -> None:
+    """Send return-date reminders from stored due dates (no site lookups)."""
+    for toy in await STORE.get_all_borrowed_toys():
         if not toy.due_date:
-            processed.add(key)
             continue
         try:
             due = date.fromisoformat(toy.due_date)
         except ValueError:
-            processed.add(key)
             continue
 
-        days_left = (due - today).days
-        stage = _due_stage(days_left)
+        stage = _due_stage((due - today).days)
         if not stage or stage in toy.notified:
-            processed.add(key)
             continue
 
         text = _format_due_reminder(toy, due, today)
@@ -2151,33 +2289,21 @@ async def _process_due_checks(
             continue
 
         await STORE.mark_borrowed_notified(toy.chat_id, toy.toy_id, stage)
-        processed.add(key)
 
 
 async def due_worker(application: Application) -> None:
-    """Check borrowed toys daily and send return-date reminders.
+    """Send return-date reminders once a day after ``DUE_NOTIFY_HOUR``.
 
-    Runs every few minutes, but only acts after ``DUE_NOTIFY_HOUR``. Each toy is
-    processed at most once per day; failed lookups or sends are retried on the
-    next loop until they succeed.
+    Return detection runs in ``monitor_worker`` on each chat's /주기, so this
+    worker only reads the stored due dates and never hits the site.
     """
     logger.info("Borrowed-toy reminder worker started.")
-    processed_day: date | None = None
-    processed: set[tuple[int, str]] = set()
 
     while True:
         try:
             now = datetime.now()
-            today = now.date()
-            if processed_day != today:
-                processed_day = today
-                processed.clear()
-
-            if now.hour < DUE_NOTIFY_HOUR:
-                await asyncio.sleep(DUE_CHECK_INTERVAL_SECONDS)
-                continue
-
-            await _process_due_checks(application, today, processed)
+            if now.hour >= DUE_NOTIFY_HOUR:
+                await _send_due_reminders(application, now.date())
             await asyncio.sleep(DUE_CHECK_INTERVAL_SECONDS)
         except asyncio.CancelledError:
             logger.info("Borrowed-toy reminder worker cancelled.")

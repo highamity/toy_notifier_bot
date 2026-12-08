@@ -429,12 +429,19 @@ async def resolve_branch(toy_id: str, toy_name: str, timeout: float = 10.0) -> s
     return "지점 확인불가"
 
 
-async def get_toy_info(toy_id: str, timeout: float = 15.0) -> Optional[ToyInfo]:
-    """Asynchronously fetch and parse toy information by its ID, including branch resolution."""
+async def get_toy_info(
+    toy_id: str, timeout: float = 15.0, with_branch: bool = True
+) -> Optional[ToyInfo]:
+    """Asynchronously fetch and parse toy information by its ID.
+
+    ``with_branch=False`` skips the three extra branch searches; background
+    checks use it because the branch is already stored locally.
+    """
     info = await asyncio.to_thread(_fetch_toy_sync, toy_id, timeout)
     if not info:
         return None
-    info.branch = await resolve_branch(info.toy_id, info.name, timeout)
+    if with_branch:
+        info.branch = await resolve_branch(info.toy_id, info.name, timeout)
     return info
 
 
