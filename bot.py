@@ -331,6 +331,87 @@ def _borrowed_list_pages(toys: list[BorrowedToy], today: date) -> list[str]:
     return pages
 
 
+# Generic "확인 중..." notice handling: replace it in place with the result.
+MESSAGE_CHUNK_LIMIT = 3900
+
+
+def _split_message(text: str, limit: int = MESSAGE_CHUNK_LIMIT) -> list[str]:
+    """Split a message into Telegram-sized chunks without cutting HTML tags."""
+    chunks: list[str] = []
+    current = ""
+    for line in text.split("\n"):
+        candidate = f"{current}\n{line}" if current else line
+        if current and len(candidate) > limit:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+        # A single line longer than the cap has to be cut hard.
+        while len(current) > limit:
+            chunks.append(current[:limit])
+            current = current[limit:]
+    if current:
+        chunks.append(current)
+    return chunks or [""]
+
+
+async def _finish_progress(
+    notice,
+    msg,
+    text: str,
+    *,
+    reply_markup=None,
+    keyboard_last: bool = False,
+) -> None:
+    """Replace a "확인 중..." notice with the finished result.
+
+    Long results are split so every message fits Telegram's limit. When editing
+    is impossible (e.g. the notice is too old) the result is sent as a new
+    message instead, so the progress notice never stays stale.
+    """
+    chunks = _split_message(text)
+    last_index = len(chunks) - 1
+    if len(chunks) == 1:
+        first_markup = reply_markup
+        rest_markup = None
+    else:
+        first_markup = None if keyboard_last else reply_markup
+        rest_markup = reply_markup if keyboard_last else None
+
+    if notice is None:
+        await msg.reply_text(
+            chunks[0],
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=first_markup,
+        )
+    else:
+        try:
+            await notice.edit_text(
+                chunks[0],
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=first_markup,
+            )
+        except Exception as e:
+            if "not modified" not in str(e).lower():
+                logger.warning("Failed to edit progress message: %s", e)
+                await msg.reply_text(
+                    chunks[0],
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                    reply_markup=first_markup,
+                )
+
+    for index, chunk in enumerate(chunks[1:], start=1):
+        await msg.reply_text(
+            chunk,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=rest_markup if index == last_index else None,
+        )
+
+
 def _format_due_reminder(toy: BorrowedToy, due: date, today: date) -> str:
     days_left = (due - today).days
     if days_left > 0:
@@ -851,30 +932,45 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     default_branch = await STORE.get_default_branch(chat.id)
     branch_filter = branch_override if explicit else default_branch
 
-    await msg.reply_text(
+    notice = await msg.reply_text(
         f"🔍 '<code>{html.escape(query)}</code>' 정보를 확인 중입니다...",
         parse_mode=ParseMode.HTML,
     )
 
     # 1. Check if direct toy ID lookup works (e.g. JR02269)
-    info = await get_toy_info(query)
+    try:
+        info = await get_toy_info(query)
+    except Exception as e:
+        logger.error("Toy lookup failed for %s: %s", query, e)
+        await _finish_progress(
+            notice, msg, "❌ 조회 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요."
+        )
+        return
     used_fallback = False
 
     # 2. If not found by direct ID, search by toy name
     if not info:
-        target_id, results, used_fallback = await _lookup_toy_candidates(
-            query, branch_filter
-        )
+        try:
+            target_id, results, used_fallback = await _lookup_toy_candidates(
+                query, branch_filter
+            )
+        except Exception as e:
+            logger.error("Toy search failed for %s: %s", query, e)
+            await _finish_progress(
+                notice, msg, "❌ 조회 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요."
+            )
+            return
         if not results:
             branch_note = (
                 f" (<b>{html.escape(branch_filter)}</b> 우선 검색)"
                 if branch_filter
                 else ""
             )
-            await msg.reply_text(
+            await _finish_progress(
+                notice,
+                msg,
                 f"❌ '<b>{html.escape(query)}</b>'{branch_note}에 해당하는 물품 또는 고유번호를 찾을 수 없습니다.\n"
                 "물품명이나 고유번호(예: <code>JR02269</code>)를 다시 확인해주세요.",
-                parse_mode=ParseMode.HTML,
             )
             return
 
@@ -901,16 +997,18 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     f"<i>(총 {len(results)}건 중 상위 10건 표시. 더 정확한 물품명을 입력하시면 바로 등록됩니다)</i>\n"
                 )
             lines.append(f"🔗 <a href='{RESERVATION_URL}'>장난감도서관 예약 페이지</a>")
-            await msg.reply_text(
-                "\n".join(lines),
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-            )
+            await _finish_progress(notice, msg, "\n".join(lines))
             return
 
-        info = await get_toy_info(target_id)
+        try:
+            info = await get_toy_info(target_id)
+        except Exception as e:
+            logger.error("Toy detail lookup failed for %s: %s", target_id, e)
+            info = None
         if not info:
-            await msg.reply_text("❌ 물품 상세 정보를 불러오지 못했습니다. 잠시 후 다시 시도해주세요.")
+            await _finish_progress(
+                notice, msg, "❌ 물품 상세 정보를 불러오지 못했습니다. 잠시 후 다시 시도해주세요."
+            )
             return
 
     interval = await STORE.get_interval(chat.id, DEFAULT_INTERVAL_MINUTES)
@@ -941,7 +1039,7 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     else:
         reply_msg += "🔔 대여가능으로 변경되는 즉시 이 채팅방으로 알림을 보내드립니다."
 
-    await msg.reply_text(reply_msg, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+    await _finish_progress(notice, msg, reply_msg)
 
 
 async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -979,12 +1077,19 @@ async def _run_search(
 ) -> None:
     """Fetch and render the first page of a search for the given chat."""
     branch_label = _branch_label(branch_filter)
-    await msg.reply_text(
+    notice = await msg.reply_text(
         f"🔍 '<b>{html.escape(query)}</b>' · 🏠 <b>{html.escape(branch_label)}</b> 장난감을 검색 중입니다...",
         parse_mode=ParseMode.HTML,
     )
 
-    pages = await search_toys_page(query, branches=_branches_for(branch_filter))
+    try:
+        pages = await search_toys_page(query, branches=_branches_for(branch_filter))
+    except Exception as e:
+        logger.error("Search failed for %r: %s", query, e)
+        await _finish_progress(
+            notice, msg, "❌ 검색 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요."
+        )
+        return
     total = sum(page.total for page in pages)
     session = SearchSession(
         token=secrets.token_hex(4),
@@ -1006,20 +1111,21 @@ async def _run_search(
                 f"\n💡 <code>/검색 {html.escape(query)} @전체</code>로 "
                 "전체 지점에서 다시 검색해보세요."
             )
-        await msg.reply_text(
+        await _finish_progress(
+            notice,
+            msg,
             f"❌ '<b>{html.escape(query)}</b>' · 🏠 <b>{html.escape(branch_label)}</b> 검색 결과가 없습니다.\n"
             f"다른 단어로 다시 검색해보세요.{hint}",
-            parse_mode=ParseMode.HTML,
         )
         return
 
     await _ensure_results(session, SEARCH_PAGE_SIZE)
     _register_search_session(session)
 
-    await msg.reply_text(
+    await _finish_progress(
+        notice,
+        msg,
         _render_search_page(session, 1),
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
         reply_markup=_search_keyboard(session, 1),
     )
 
@@ -1241,6 +1347,7 @@ async def _send_borrow_confirmation(
     due: date | None,
     overridden: bool,
     note: str | None = None,
+    notice=None,
 ) -> None:
     """Send the borrowed-toy confirmation with a photo when available."""
     caption = _format_borrow_caption(info, due, date.today(), overridden, note)
@@ -1257,6 +1364,9 @@ async def _send_borrow_confirmation(
             return
         except Exception as e:
             logger.warning("Failed to send borrow photo for %s: %s", info.toy_id, e)
+    if notice is not None:
+        await _finish_progress(notice, message, caption)
+        return
     await message.reply_text(
         caption,
         parse_mode=ParseMode.HTML,
@@ -1319,27 +1429,39 @@ async def cmd_borrow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     default_branch = await STORE.get_default_branch(chat.id)
     branch_filter = branch_override if explicit else default_branch
 
-    await msg.reply_text(
+    notice = await msg.reply_text(
         f"🔍 '<code>{html.escape(query)}</code>' 정보를 확인 중입니다...",
         parse_mode=ParseMode.HTML,
     )
 
-    info = await get_toy_info(query)
+    try:
+        info = await get_toy_info(query)
+    except Exception as e:
+        logger.error("Toy lookup failed for %s: %s", query, e)
+        info = None
     used_fallback = False
     if not info:
-        target_id, results, used_fallback = await _lookup_toy_candidates(
-            query, branch_filter
-        )
+        try:
+            target_id, results, used_fallback = await _lookup_toy_candidates(
+                query, branch_filter
+            )
+        except Exception as e:
+            logger.error("Toy search failed for %s: %s", query, e)
+            await _finish_progress(
+                notice, msg, "❌ 조회 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요."
+            )
+            return
         if not results:
             branch_note = (
                 f" (<b>{html.escape(branch_filter)}</b> 우선 검색)"
                 if branch_filter
                 else ""
             )
-            await msg.reply_text(
+            await _finish_progress(
+                notice,
+                msg,
                 f"❌ '<b>{html.escape(query)}</b>'{branch_note}에 해당하는 물품을 찾을 수 없습니다.\n"
                 "물품명이나 고유번호(예: <code>JR02269</code>)를 다시 확인해주세요.",
-                parse_mode=ParseMode.HTML,
             )
             return
 
@@ -1373,23 +1495,27 @@ async def cmd_borrow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 )
             if len(results) > 10:
                 lines.append("<i>(상위 10건만 표시됩니다. 더 정확한 물품명을 입력해주세요)</i>")
-            await msg.reply_text(
-                "\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True
+            await _finish_progress(notice, msg, "\n".join(lines))
+            return
+
+        try:
+            info = await get_toy_info(target_id)
+        except Exception as e:
+            logger.error("Toy detail lookup failed for %s: %s", target_id, e)
+            info = None
+        if not info:
+            await _finish_progress(
+                notice, msg, "❌ 물품 상세 정보를 불러오지 못했습니다. 잠시 후 다시 시도해주세요."
             )
             return
 
-        info = await get_toy_info(target_id)
-        if not info:
-            await msg.reply_text("❌ 물품 상세 정보를 불러오지 못했습니다. 잠시 후 다시 시도해주세요.")
-            return
-
     if info.is_available:
-        await msg.reply_text(
+        await _finish_progress(
+            notice,
+            msg,
             f"⚠️ <b>{html.escape(info.name)}</b> (<code>{html.escape(info.toy_id)}</code>)은(는) "
             "사이트 기준 <b>대여중</b>이 아닙니다.\n\n"
             "빌린 물품만 등록할 수 있습니다. 현재 상태를 확인해주세요.",
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True,
         )
         return
 
@@ -1413,7 +1539,7 @@ async def cmd_borrow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if used_fallback and branch_filter:
         fallback_note = f"{branch_filter}에는 없어 전체 지점에서 찾았습니다."
     await _send_borrow_confirmation(
-        msg, info, effective_due, overridden, fallback_note
+        msg, info, effective_due, overridden, fallback_note, notice=notice
     )
 
 
@@ -1642,11 +1768,18 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
         return
 
-    await msg.reply_text(f"🔄 등록된 {len(toys)}개 물품의 실시간 상태를 조회 중입니다...", parse_mode=ParseMode.HTML)
+    notice = await msg.reply_text(
+        f"🔄 등록된 {len(toys)}개 물품의 실시간 상태를 조회 중입니다...",
+        parse_mode=ParseMode.HTML,
+    )
 
     lines = ["📊 <b>실시간 상태 조회 결과</b>\n"]
     for t in toys:
-        info = await get_toy_info(t.toy_id)
+        try:
+            info = await get_toy_info(t.toy_id)
+        except Exception as e:
+            logger.error("Status lookup failed for %s: %s", t.toy_id, e)
+            info = None
         if info:
             await STORE.update_toy_status(chat.id, info.toy_id, info.status_text, info.is_available)
             status_emoji = "🟢" if info.is_available else "🔴"
@@ -1663,11 +1796,12 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             )
 
     lines.append(f"\n🔗 <a href='{RESERVATION_URL}'>예약 페이지 열기</a>")
-    await msg.reply_text(
+    await _finish_progress(
+        notice,
+        msg,
         "\n".join(lines),
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
         reply_markup=MAIN_KEYBOARD,
+        keyboard_last=True,
     )
 
 
@@ -1839,15 +1973,22 @@ async def cmd_childroom(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             return
         target = parsed
 
-    await msg.reply_text(
+    notice = await msg.reply_text(
         f"🏠 <b>하늘열린육아방</b> {_format_childroom_date(target)} 현황을 확인 중입니다...",
         parse_mode=ParseMode.HTML,
     )
-    text = await _build_childroom_text(target, today)
-    await msg.reply_text(
+    try:
+        text = await _build_childroom_text(target, today)
+    except Exception as e:
+        logger.error("Failed to load childroom status for %s: %s", target, e)
+        await _finish_progress(
+            notice, msg, "❌ 육아방 현황을 불러오지 못했습니다. 잠시 후 다시 시도해주세요."
+        )
+        return
+    await _finish_progress(
+        notice,
+        msg,
         text,
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
         reply_markup=_childroom_keyboard(target, today),
     )
 

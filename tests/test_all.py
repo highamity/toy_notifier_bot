@@ -134,9 +134,10 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
     async def test_bot_commands(self):
         """Test bot command handlers using mock updates."""
         chat_id = 112233
+        notice = AsyncMock()
         update = MagicMock()
         update.effective_chat.id = chat_id
-        update.effective_message.reply_text = AsyncMock()
+        update.effective_message.reply_text = AsyncMock(return_value=notice)
         update.effective_message.text = "/start"
 
         context = MagicMock()
@@ -150,8 +151,7 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         # 2. /추가 JR02269
         context.args = ["JR02269"]
         await cmd_add(update, context)
-        reply_calls = update.effective_message.reply_text.call_args_list
-        last_reply = reply_calls[-1][0][0]
+        last_reply = notice.edit_text.call_args[0][0]
         self.assertIn("정상적으로 등록되었습니다", last_reply)
         self.assertIn("아가보행기1", last_reply)
 
@@ -206,7 +206,7 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         # 9. Search command: /검색 보행기
         update.effective_message.text = "/검색 보행기"
         await handle_korean_commands(update, context)
-        search_reply = update.effective_message.reply_text.call_args[0][0]
+        search_reply = notice.edit_text.call_args[0][0]
         self.assertIn("검색 결과", search_reply)
         self.assertIn("아가보행기", search_reply)
 
@@ -507,7 +507,9 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         update.effective_chat.id = chat_id
         update.effective_chat.type = chat_type
         update.effective_message.text = text
-        update.effective_message.reply_text = AsyncMock()
+        notice = AsyncMock()
+        update.notice = notice
+        update.effective_message.reply_text = AsyncMock(return_value=notice)
         update.effective_message.reply_photo = AsyncMock()
         return update
 
@@ -527,9 +529,8 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
             await handle_plain_text_search(update, MagicMock())
 
         mock_search.assert_awaited()
-        texts = [call[0][0] for call in update.effective_message.reply_text.call_args_list]
-        self.assertTrue(any("검색 중" in t for t in texts))
-        self.assertTrue(any("검색 결과" in t for t in texts))
+        self.assertIn("검색 중", update.effective_message.reply_text.call_args[0][0])
+        self.assertIn("검색 결과", update.notice.edit_text.call_args[0][0])
 
     async def test_plain_text_ignored_in_group(self):
         update = self._plain_update("보행기", chat_type="group")
@@ -600,8 +601,7 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         with patch.object(bot, "search_toys_page", AsyncMock(return_value=empty_pages)):
             await handle_plain_text_search(update, MagicMock())
 
-        texts = [call[0][0] for call in update.effective_message.reply_text.call_args_list]
-        self.assertTrue(any("검색 결과가 없습니다" in t for t in texts))
+        self.assertIn("검색 결과가 없습니다", update.notice.edit_text.call_args[0][0])
 
     # ------------------------------------------------------------------
     # Borrowed toys / return-date reminders
@@ -739,7 +739,8 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         update = MagicMock()
         update.effective_chat.id = chat_id
         update.effective_message.text = "/빌림 보행기"
-        update.effective_message.reply_text = AsyncMock()
+        notice = AsyncMock()
+        update.effective_message.reply_text = AsyncMock(return_value=notice)
         context = MagicMock()
         context.args = ["보행기"]
 
@@ -752,7 +753,7 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         ):
             await bot.cmd_borrow(update, context)
 
-        text = update.effective_message.reply_text.call_args[0][0]
+        text = notice.edit_text.call_args[0][0]
         self.assertIn("📄 상세", text)
         self.assertIn("start=d_pub_", text)
         self.assertIn("<code>/빌림 JR10</code>", text)
@@ -837,6 +838,113 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"{len(pages)}/{len(pages)}", pages[-1])
         self.assertIn("/반납 JR00000", pages[0])
 
+    def test_split_message_respects_limit(self):
+        text = "\n".join(f"줄 {i} " + "가" * 100 for i in range(60))
+        chunks = bot._split_message(text)
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(
+            all(len(chunk) <= bot.MESSAGE_CHUNK_LIMIT for chunk in chunks)
+        )
+        self.assertEqual("\n".join(chunks), text)
+
+    async def test_finish_progress_edits_notice(self):
+        notice = AsyncMock()
+        msg = MagicMock()
+        msg.reply_text = AsyncMock()
+
+        await bot._finish_progress(notice, msg, "✅ 결과", reply_markup="MARK")
+
+        notice.edit_text.assert_awaited_once()
+        self.assertEqual(notice.edit_text.call_args[0][0], "✅ 결과")
+        self.assertEqual(notice.edit_text.call_args.kwargs["reply_markup"], "MARK")
+        msg.reply_text.assert_not_awaited()
+
+    async def test_finish_progress_falls_back_to_new_message(self):
+        notice = AsyncMock()
+        notice.edit_text = AsyncMock(
+            side_effect=Exception("message can't be edited")
+        )
+        msg = MagicMock()
+        msg.reply_text = AsyncMock()
+
+        await bot._finish_progress(notice, msg, "✅ 결과")
+
+        msg.reply_text.assert_awaited_once()
+        self.assertEqual(msg.reply_text.call_args[0][0], "✅ 결과")
+
+    async def test_finish_progress_splits_long_result(self):
+        notice = AsyncMock()
+        msg = MagicMock()
+        msg.reply_text = AsyncMock()
+        text = "\n".join(f"줄 {i} " + "가" * 100 for i in range(60))
+
+        await bot._finish_progress(
+            notice, msg, text, reply_markup="MARK", keyboard_last=True
+        )
+
+        self.assertGreater(msg.reply_text.await_count, 0)
+        self.assertIsNone(notice.edit_text.call_args.kwargs["reply_markup"])
+        self.assertEqual(msg.reply_text.call_args.kwargs["reply_markup"], "MARK")
+        rebuilt = "\n".join(
+            [notice.edit_text.call_args[0][0]]
+            + [call[0][0] for call in msg.reply_text.call_args_list]
+        )
+        self.assertEqual(rebuilt, text)
+
+    async def test_borrow_photo_keeps_progress_notice(self):
+        chat_id = 6061
+        info = ToyInfo(
+            toy_id="JR02269",
+            name="아가보행기1",
+            branch="명륜점",
+            is_available=False,
+            status_text="대여중 (2026-09-29 반납예정)",
+            return_date="2026-09-29",
+            image_url="https://example.com/toy.jpg",
+        )
+        update = MagicMock()
+        update.effective_chat.id = chat_id
+        update.effective_message.text = "/빌림 JR02269"
+        notice = AsyncMock()
+        update.effective_message.reply_text = AsyncMock(return_value=notice)
+        update.effective_message.reply_photo = AsyncMock()
+        context = MagicMock()
+        context.args = ["JR02269"]
+
+        with patch.object(bot, "get_toy_info", AsyncMock(return_value=info)), patch.object(
+            bot, "fetch_toy_image", AsyncMock(return_value=b"img")
+        ):
+            await bot.cmd_borrow(update, context)
+
+        update.effective_message.reply_photo.assert_awaited()
+        notice.edit_text.assert_not_awaited()
+
+    async def test_borrow_without_photo_edits_notice(self):
+        chat_id = 6062
+        info = ToyInfo(
+            toy_id="JR02269",
+            name="아가보행기1",
+            branch="명륜점",
+            is_available=False,
+            status_text="대여중 (2026-09-29 반납예정)",
+            return_date="2026-09-29",
+            image_url=None,
+        )
+        update = MagicMock()
+        update.effective_chat.id = chat_id
+        update.effective_message.text = "/빌림 JR02269"
+        notice = AsyncMock()
+        update.effective_message.reply_text = AsyncMock(return_value=notice)
+        update.effective_message.reply_photo = AsyncMock()
+        context = MagicMock()
+        context.args = ["JR02269"]
+
+        with patch.object(bot, "get_toy_info", AsyncMock(return_value=info)):
+            await bot.cmd_borrow(update, context)
+
+        update.effective_message.reply_photo.assert_not_awaited()
+        self.assertIn("반납예정일", notice.edit_text.call_args[0][0])
+
     async def test_korean_borrow_routing(self):
         chat_id = 6060
         info = ToyInfo(
@@ -877,7 +985,8 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         update = MagicMock()
         update.effective_chat.id = chat_id
         update.effective_message.text = "/빌림 JR02269"
-        update.effective_message.reply_text = AsyncMock()
+        notice = AsyncMock()
+        update.effective_message.reply_text = AsyncMock(return_value=notice)
         context = MagicMock()
         context.args = ["JR02269"]
 
@@ -885,7 +994,7 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
             await bot.cmd_borrow(update, context)
 
         self.assertEqual(await self.store.get_borrowed_toys(chat_id), [])
-        last_text = update.effective_message.reply_text.call_args[0][0]
+        last_text = notice.edit_text.call_args[0][0]
         self.assertIn("대여중", last_text)
 
     async def test_send_due_reminders_sends_each_stage_once(self):
@@ -1096,8 +1205,9 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             mock_search.call_args.kwargs["branches"], [("명륜동", "명륜점")]
         )
-        texts = [c[0][0] for c in update.effective_message.reply_text.call_args_list]
-        self.assertTrue(any("명륜점" in t and "검색 결과" in t for t in texts))
+        text = update.notice.edit_text.call_args[0][0]
+        self.assertIn("명륜점", text)
+        self.assertIn("검색 결과", text)
 
     async def test_search_all_override(self):
         chat_id = 4444
@@ -1118,8 +1228,7 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
             await handle_plain_text_search(update, MagicMock())
 
         self.assertIsNone(mock_search.call_args.kwargs["branches"])
-        texts = [c[0][0] for c in update.effective_message.reply_text.call_args_list]
-        self.assertTrue(any("전체 지점" in t for t in texts))
+        self.assertIn("전체 지점", update.notice.edit_text.call_args[0][0])
 
     async def test_search_branch_switch_callback(self):
         await self.store.set_default_branch(555, "명륜점", default_interval=120)
@@ -1208,7 +1317,8 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         update = MagicMock()
         update.effective_chat.id = chat_id
         update.effective_message.text = "/추가 보행기"
-        update.effective_message.reply_text = AsyncMock()
+        notice = AsyncMock()
+        update.effective_message.reply_text = AsyncMock(return_value=notice)
         context = MagicMock()
         context.args = []
 
@@ -1227,8 +1337,7 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(mock_search.await_count, 2)
         self.assertIsNone(mock_search.call_args.kwargs.get("branches"))
-        texts = [c[0][0] for c in update.effective_message.reply_text.call_args_list]
-        self.assertTrue(any("전체 지점에서 찾았습니다" in t for t in texts))
+        self.assertIn("전체 지점에서 찾았습니다", notice.edit_text.call_args[0][0])
         toys = await self.store.get_toys_for_chat(chat_id)
         self.assertEqual(toys[0].toy_id, "JR2")
 
@@ -1382,31 +1491,32 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         update = MagicMock()
         update.effective_chat.id = 1001
         update.effective_message.text = "/육아방 2026-12-07"
-        update.effective_message.reply_text = AsyncMock()
+        notice = AsyncMock()
+        update.effective_message.reply_text = AsyncMock(return_value=notice)
         context = MagicMock()
         context.args = []
 
         with patch.object(bot, "get_childroom_day", AsyncMock(return_value=day)):
             await handle_korean_commands(update, context)
 
-        texts = [c[0][0] for c in update.effective_message.reply_text.call_args_list]
-        self.assertTrue(any("2026-12-07" in t and "1회차" in t for t in texts))
-        final_kwargs = update.effective_message.reply_text.call_args_list[-1].kwargs
-        self.assertIn("reply_markup", final_kwargs)
+        text = notice.edit_text.call_args[0][0]
+        self.assertIn("2026-12-07", text)
+        self.assertIn("1회차", text)
+        self.assertIn("reply_markup", notice.edit_text.call_args.kwargs)
 
     async def test_childroom_unopened_month(self):
         update = MagicMock()
         update.effective_chat.id = 1001
         update.effective_message.text = "/육아방 2027-01-05"
-        update.effective_message.reply_text = AsyncMock()
+        notice = AsyncMock()
+        update.effective_message.reply_text = AsyncMock(return_value=notice)
         context = MagicMock()
         context.args = []
 
         with patch.object(bot, "get_childroom_day", AsyncMock(return_value=None)):
             await handle_korean_commands(update, context)
 
-        texts = [c[0][0] for c in update.effective_message.reply_text.call_args_list]
-        self.assertTrue(any("아직 열리지 않았습니다" in t for t in texts))
+        self.assertIn("아직 열리지 않았습니다", notice.edit_text.call_args[0][0])
 
     async def test_childroom_closed_today_shows_next_open(self):
         today = date(2026, 12, 6)
