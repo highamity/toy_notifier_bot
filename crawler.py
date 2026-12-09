@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+import http.cookiejar
 import logging
 import re
 import ssl
 import time
 from typing import Optional
+import unicodedata
 import urllib.parse
 import urllib.request
 
@@ -565,4 +567,345 @@ async def search_toys(
     for page in pages:
         combined.extend(page.results)
     return combined
+
+
+# ---------------------------------------------------------------------------
+# Member login: 마이페이지 → 장난감도서관 → 대여관리
+#
+# The loan list is only visible after a plain form login (no captcha), so the
+# crawler keeps one cookie jar and re-logs in when the session expires.
+# ---------------------------------------------------------------------------
+
+LIBRARY_LOGIN_PAGE_URL = (
+    "https://www.jnccic.or.kr/main/main.php?categoryid=01&menuid=01&groupid=00"
+)
+LIBRARY_LOGIN_POST_URL = "https://www.jnccic.or.kr/logic/session_start.php"
+LIBRARY_LOANS_URL = (
+    "https://www.jnccic.or.kr/main/main.php?categoryid=01&menuid=11&groupid=02"
+)
+
+# The loan list shows 10 rows per page; a family account never needs more.
+LOAN_PAGE_MAX_PAGES = 10
+LOAN_CACHE_TTL_SECONDS = 20
+LOAN_NETWORK_BACKOFF_SECONDS = 60
+LOAN_AUTH_BACKOFF_SECONDS = (300, 600, 1200, 2400, 3600)
+
+# A signed-in loan page always renders the board form; a signed-out request is
+# redirected to the login page by an inline script instead.
+_LOAN_FORM_MARKER = 'name="boardtype" value="plend"'
+_LOAN_ROW_MARKER = 'data-label="물품번호"'
+
+_TAG_RE = re.compile(r"<[^>]+>")
+_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_DATE_RE = re.compile(r"(\d{4})[-./](\d{1,2})[-./](\d{1,2})")
+_TR_RE = re.compile(r"<tr[^>]*>(.*?)</tr>", re.DOTALL)
+_TD_RE = re.compile(
+    r"<td[^>]*data-label=[\"']([^\"']+)[\"'][^>]*>(.*?)</td>", re.DOTALL
+)
+_BOARD_FORM_RE = re.compile(
+    r"<form[^>]*name=[\"']boardForm[\"'].*?</form>", re.DOTALL | re.IGNORECASE
+)
+_INPUT_RE = re.compile(r"<input[^>]*>", re.IGNORECASE)
+
+
+class LibraryError(Exception):
+    """Base error for member-only pages. The message is safe to show users."""
+
+
+class LibraryAuthError(LibraryError):
+    """Login failed or the session could not be established."""
+
+
+class LibraryUnavailable(LibraryError):
+    """The site is unreachable or returned something unexpected."""
+
+
+@dataclass
+class MyLoan:
+    """One row of the site's 대여관리 list."""
+
+    toy_id: str
+    name: str
+    loan_date: Optional[str] = None
+    due_date: Optional[str] = None
+    return_date: Optional[str] = None
+    status: str = ""
+    active: bool = False
+    branch: Optional[str] = None
+
+
+def _nfc(value: str) -> str:
+    return unicodedata.normalize("NFC", value or "")
+
+
+def _clean_cell(value: str) -> str:
+    text = _TAG_RE.sub(" ", _COMMENT_RE.sub("", value or ""))
+    return " ".join(text.split())
+
+
+def _normalize_date(value: str) -> Optional[str]:
+    m = _DATE_RE.search(value or "")
+    if not m:
+        return None
+    try:
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+    except ValueError:
+        return None
+
+
+def _is_active_loan(
+    loan_date: Optional[str], return_date: Optional[str], status: str
+) -> bool:
+    """대여일이 있고 아직 반납되지 않은 행만 대여중으로 본다."""
+    if not loan_date or return_date:
+        return False
+    return "반납" not in status and "취소" not in status
+
+
+def _parse_max_page(html: str) -> int:
+    m = re.search(
+        r"<div[^>]*class=[\"'][^\"']*pagination[^\"']*[\"'][^>]*>(.*?)</div>",
+        html,
+        re.DOTALL,
+    )
+    if not m:
+        return 1
+    pages = [
+        int(value)
+        for value in re.findall(
+            r"boardPage\(\s*[\"']?(\d+)[\"']?\s*\)", m.group(1)
+        )
+    ]
+    return max(pages) if pages else 1
+
+
+def parse_loan_page(html: str) -> tuple[list[MyLoan], int]:
+    """Parse one page of the loan list. Returns (rows, last page number)."""
+    loans: list[MyLoan] = []
+    for row in _TR_RE.findall(html):
+        cells: dict[str, str] = {}
+        for m in _TD_RE.finditer(row):
+            label = _nfc(m.group(1)).strip()
+            cells[label] = _clean_cell(m.group(2))
+
+        toy_id = (cells.get("물품번호") or "").strip().upper()
+        if not toy_id:
+            continue
+
+        status = cells.get("상태") or ""
+        loan_date = _normalize_date(cells.get("대여일") or "")
+        due_date = _normalize_date(cells.get("반납예정일") or "")
+        return_date = _normalize_date(cells.get("반납일") or "")
+        loans.append(
+            MyLoan(
+                toy_id=toy_id,
+                name=(cells.get("장난감명") or "").strip() or toy_id,
+                loan_date=loan_date,
+                due_date=due_date,
+                return_date=return_date,
+                status=status,
+                active=_is_active_loan(loan_date, return_date, status),
+            )
+        )
+    return loans, _parse_max_page(html)
+
+
+def _loan_form_fields(html: str) -> dict[str, str]:
+    """Collect the hidden inputs of boardForm so page links can be replayed."""
+    m = _BOARD_FORM_RE.search(html or "")
+    if not m:
+        return {}
+    fields: dict[str, str] = {}
+    for tag in _INPUT_RE.findall(m.group(0)):
+        name = re.search(r"name=[\"']([^\"']+)[\"']", tag, re.IGNORECASE)
+        if not name:
+            continue
+        value = re.search(r"value=[\"']([^\"']*)[\"']", tag, re.IGNORECASE)
+        fields[name.group(1)] = value.group(1) if value else ""
+    return fields
+
+
+def _looks_like_loan_page(html: str) -> bool:
+    return _LOAN_ROW_MARKER in html or _LOAN_FORM_MARKER in html
+
+
+class LibrarySite:
+    """Cookie-backed session for the member-only loan list."""
+
+    def __init__(self, user_id: str, password: str, timeout: float = 20.0) -> None:
+        self._user_id = user_id
+        self._password = password
+        self._timeout = timeout
+        self._jar = http.cookiejar.CookieJar()
+        self._opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self._jar),
+            urllib.request.HTTPSHandler(context=_ssl_context()),
+        )
+        self._logged_in = False
+
+    def _open(
+        self,
+        url: str,
+        data: Optional[bytes] = None,
+        referer: Optional[str] = None,
+    ) -> str:
+        headers = {"User-Agent": SITE_USER_AGENT}
+        if data is not None:
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        if referer:
+            headers["Referer"] = referer
+        req = urllib.request.Request(url, data=data, headers=headers)
+        with self._opener.open(req, timeout=self._timeout) as resp:
+            return resp.read().decode("utf-8", errors="replace")
+
+    def login(self) -> None:
+        payload = urllib.parse.urlencode(
+            {
+                "user_id": self._user_id,
+                "user_pwd": self._password,
+                "login_target_home": "0",
+            }
+        ).encode("utf-8")
+        self._open(
+            LIBRARY_LOGIN_POST_URL, data=payload, referer=LIBRARY_LOGIN_PAGE_URL
+        )
+        self._logged_in = True
+        logger.info("Library site login submitted.")
+
+    def _load_loan_page(
+        self,
+        url: str,
+        data: Optional[bytes] = None,
+        referer: Optional[str] = None,
+    ) -> str:
+        html = self._open(url, data=data, referer=referer)
+        if _looks_like_loan_page(html):
+            return html
+
+        # Session missing/expired: log in once and replay the same request.
+        logger.info("Loan page requires login; re-authenticating.")
+        self.login()
+        html = self._open(url, data=data, referer=referer)
+        if not _looks_like_loan_page(html):
+            self._logged_in = False
+            raise LibraryAuthError(
+                "사이트 로그인에 실패했습니다. 아이디/비밀번호를 확인해주세요."
+            )
+        return html
+
+    def fetch_active_loans(self) -> list[MyLoan]:
+        """Return every currently borrowed row across all list pages."""
+        if not self._logged_in:
+            self.login()
+
+        html = self._load_loan_page(LIBRARY_LOANS_URL, referer=LIBRARY_LOGIN_PAGE_URL)
+        rows, max_page = parse_loan_page(html)
+        fields = _loan_form_fields(html)
+
+        seen = {row.toy_id for row in rows}
+        page = 2
+        while fields and page <= min(max_page, LOAN_PAGE_MAX_PAGES):
+            data = dict(fields)
+            data["board"] = "list"
+            data["page"] = str(page)
+            data["sch_st"] = ""
+            body = urllib.parse.urlencode(data).encode("utf-8")
+            page_html = self._load_loan_page(
+                SEARCH_URL, data=body, referer=LIBRARY_LOANS_URL
+            )
+            page_rows, page_max = parse_loan_page(page_html)
+            max_page = max(max_page, page_max)
+            fresh = [row for row in page_rows if row.toy_id not in seen]
+            if not fresh:
+                break
+            seen.update(row.toy_id for row in fresh)
+            rows.extend(fresh)
+            page += 1
+
+        if max_page > LOAN_PAGE_MAX_PAGES:
+            logger.warning(
+                "Loan list has %d pages; only the first %d were read.",
+                max_page,
+                LOAN_PAGE_MAX_PAGES,
+            )
+        active = [row for row in rows if row.active]
+        logger.info("Library loans: %d rows, %d active", len(rows), len(active))
+        return active
+
+
+_LIBRARY_LOCK = asyncio.Lock()
+_LIBRARY_SITE: Optional[LibrarySite] = None
+_LIBRARY_SITE_CREDS: Optional[tuple[str, str]] = None
+_LIBRARY_CACHE: Optional[tuple[float, list[MyLoan]]] = None
+_LIBRARY_BACKOFF_UNTIL = 0.0
+_LIBRARY_AUTH_FAILURES = 0
+
+
+def reset_library_session() -> None:
+    """Forget the cached session, loans and backoff state."""
+    global _LIBRARY_SITE, _LIBRARY_SITE_CREDS, _LIBRARY_CACHE
+    global _LIBRARY_BACKOFF_UNTIL, _LIBRARY_AUTH_FAILURES
+    _LIBRARY_SITE = None
+    _LIBRARY_SITE_CREDS = None
+    _LIBRARY_CACHE = None
+    _LIBRARY_BACKOFF_UNTIL = 0.0
+    _LIBRARY_AUTH_FAILURES = 0
+
+
+async def get_my_loans(
+    user_id: str,
+    password: str,
+    *,
+    force: bool = False,
+    timeout: float = 20.0,
+) -> list[MyLoan]:
+    """Fetch the signed-in member's current loans (cached for a few seconds)."""
+    global _LIBRARY_SITE, _LIBRARY_SITE_CREDS, _LIBRARY_CACHE
+    global _LIBRARY_BACKOFF_UNTIL, _LIBRARY_AUTH_FAILURES
+
+    if not user_id or not password:
+        raise LibraryUnavailable("사이트 계정이 설정되지 않았습니다.")
+
+    async with _LIBRARY_LOCK:
+        now = time.monotonic()
+        if (
+            _LIBRARY_CACHE
+            and not force
+            and now - _LIBRARY_CACHE[0] < LOAN_CACHE_TTL_SECONDS
+        ):
+            return list(_LIBRARY_CACHE[1])
+        if now < _LIBRARY_BACKOFF_UNTIL:
+            raise LibraryUnavailable("사이트 로그인 실패로 잠시 조회를 쉬고 있습니다.")
+
+        creds = (user_id, password)
+        if _LIBRARY_SITE is None or _LIBRARY_SITE_CREDS != creds:
+            _LIBRARY_SITE = LibrarySite(user_id, password, timeout=timeout)
+            _LIBRARY_SITE_CREDS = creds
+
+        try:
+            loans = await asyncio.to_thread(_LIBRARY_SITE.fetch_active_loans)
+        except LibraryAuthError as e:
+            _LIBRARY_AUTH_FAILURES += 1
+            index = min(_LIBRARY_AUTH_FAILURES - 1, len(LOAN_AUTH_BACKOFF_SECONDS) - 1)
+            wait = LOAN_AUTH_BACKOFF_SECONDS[index]
+            _LIBRARY_BACKOFF_UNTIL = time.monotonic() + wait
+            _LIBRARY_SITE = None
+            _LIBRARY_CACHE = None
+            logger.warning(
+                "Library login failed (%d in a row); retrying in %ds.",
+                _LIBRARY_AUTH_FAILURES,
+                wait,
+            )
+            raise
+        except Exception as e:
+            _LIBRARY_BACKOFF_UNTIL = time.monotonic() + LOAN_NETWORK_BACKOFF_SECONDS
+            _LIBRARY_CACHE = None
+            logger.warning("Library loan fetch failed: %s", e)
+            raise LibraryUnavailable(
+                "사이트 대여현황을 불러오지 못했습니다."
+            ) from e
+
+        _LIBRARY_AUTH_FAILURES = 0
+        _LIBRARY_CACHE = (time.monotonic(), loans)
+        return list(loans)
 

@@ -11,3 +11,6 @@ deploy.log
 # NAS-only helper scripts that may embed secrets
 dockerRebuild.sh
 dockerStart.sh
+
+# Saved site pages used for parser work (may contain account data)
+htm/

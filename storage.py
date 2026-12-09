@@ -33,10 +33,24 @@ class BorrowedToy:
     notified_stages: str
     created_at: str
     updated_at: str
+    source: str = "manual"
 
     @property
     def notified(self) -> set[str]:
         return {stage for stage in (self.notified_stages or "").split(",") if stage}
+
+
+@dataclass
+class BorrowedSyncResult:
+    """What a site sync changed for one chat."""
+
+    added: list[BorrowedToy]
+    updated: list[BorrowedToy]
+    removed: list[BorrowedToy]
+
+    @property
+    def changed(self) -> bool:
+        return bool(self.added or self.removed)
 
 
 class ToyStore:
@@ -106,6 +120,12 @@ class ToyStore:
                 try:
                     conn.execute(
                         "ALTER TABLE borrowed_toys ADD COLUMN due_manual INTEGER NOT NULL DEFAULT 0"
+                    )
+                except sqlite3.OperationalError:
+                    pass
+                try:
+                    conn.execute(
+                        "ALTER TABLE borrowed_toys ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'"
                     )
                 except sqlite3.OperationalError:
                     pass
@@ -360,16 +380,18 @@ class ToyStore:
 
     @staticmethod
     def _row_to_borrowed(row: sqlite3.Row) -> BorrowedToy:
+        data = dict(row)
         return BorrowedToy(
-            chat_id=row["chat_id"],
-            toy_id=row["toy_id"],
-            name=row["name"],
-            branch=row["branch"] or "",
-            due_date=row["due_date"],
-            due_manual=bool(row["due_manual"]),
-            notified_stages=row["notified_stages"] or "",
-            created_at=row["created_at"],
-            updated_at=row["updated_at"],
+            chat_id=data["chat_id"],
+            toy_id=data["toy_id"],
+            name=data["name"],
+            branch=data["branch"] or "",
+            due_date=data["due_date"],
+            due_manual=bool(data["due_manual"]),
+            notified_stages=data["notified_stages"] or "",
+            created_at=data["created_at"],
+            updated_at=data["updated_at"],
+            source=(data.get("source") or "manual"),
         )
 
     async def upsert_borrowed_toy(
@@ -380,6 +402,7 @@ class ToyStore:
         branch: str,
         due_date: Optional[str],
         manual_due: Optional[bool] = None,
+        source: Optional[str] = None,
     ) -> bool:
         """Insert or update a borrowed toy.
 
@@ -387,6 +410,9 @@ class ToyStore:
         - ``True``: a user-specified date, which is never overwritten by the site.
         - ``False``: a date read from the site.
         - ``None``: refresh; keep a manual date, otherwise use ``due_date``.
+
+        ``source`` marks where the row came from ("manual" or "site"). ``None``
+        keeps the existing value on update and defaults to "manual" on insert.
 
         Returns True when the due date changed.
         """
@@ -398,6 +424,7 @@ class ToyStore:
             branch,
             due_date,
             manual_due,
+            source,
         )
 
     def _upsert_borrowed_toy_sync(
@@ -408,6 +435,7 @@ class ToyStore:
         branch: str,
         due_date: Optional[str],
         manual_due: Optional[bool],
+        source: Optional[str] = None,
     ) -> bool:
         due_date = due_date or None
         with self._lock:
@@ -421,10 +449,18 @@ class ToyStore:
                     conn.execute(
                         """
                         INSERT INTO borrowed_toys
-                            (chat_id, toy_id, name, branch, due_date, due_manual)
-                        VALUES (?, ?, ?, ?, ?, ?)
+                            (chat_id, toy_id, name, branch, due_date, due_manual, source)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (chat_id, toy_id, name, branch, due_date, 1 if manual_due else 0),
+                        (
+                            chat_id,
+                            toy_id,
+                            name,
+                            branch,
+                            due_date,
+                            1 if manual_due else 0,
+                            source or "manual",
+                        ),
                     )
                     changed = True
                 else:
@@ -444,6 +480,7 @@ class ToyStore:
                         """
                         UPDATE borrowed_toys
                         SET name = ?, branch = ?, due_date = ?, due_manual = ?, notified_stages = ?,
+                            source = COALESCE(?, source),
                             updated_at = datetime('now', 'localtime')
                         WHERE chat_id = ? AND toy_id = ?
                         """,
@@ -453,6 +490,7 @@ class ToyStore:
                             effective_due,
                             1 if is_manual else 0,
                             stages,
+                            source,
                             chat_id,
                             toy_id,
                         ),
@@ -472,7 +510,7 @@ class ToyStore:
                 rows = conn.execute(
                     """
                     SELECT chat_id, toy_id, name, branch, due_date, due_manual, notified_stages,
-                           created_at, updated_at
+                           source, created_at, updated_at
                     FROM borrowed_toys
                     WHERE chat_id = ?
                     ORDER BY due_date IS NULL, due_date ASC, created_at ASC
@@ -493,7 +531,7 @@ class ToyStore:
                 rows = conn.execute(
                     """
                     SELECT chat_id, toy_id, name, branch, due_date, due_manual, notified_stages,
-                           created_at, updated_at
+                           source, created_at, updated_at
                     FROM borrowed_toys
                     ORDER BY chat_id, due_date IS NULL, due_date ASC, created_at ASC
                     """
@@ -515,6 +553,132 @@ class ToyStore:
                 )
                 conn.commit()
                 return cur.rowcount > 0
+            finally:
+                conn.close()
+
+    async def sync_borrowed_toys(self, chat_id: int, loans) -> BorrowedSyncResult:
+        """Apply the site's current loan list to one chat.
+
+        Rows that came from the site are added/refreshed, and rows that are no
+        longer on the site are removed (returned). Manually registered rows are
+        kept and promoted to site rows when the site knows them.
+        """
+        return await asyncio.to_thread(self._sync_borrowed_toys_sync, chat_id, loans)
+
+    def _sync_borrowed_toys_sync(self, chat_id: int, loans) -> BorrowedSyncResult:
+        site: dict[str, object] = {}
+        for loan in loans:
+            toy_id = (getattr(loan, "toy_id", "") or "").strip().upper()
+            if toy_id:
+                site[toy_id] = loan
+
+        added_ids: list[str] = []
+        updated_ids: list[str] = []
+        removed: list[BorrowedToy] = []
+        select_columns = """
+            SELECT chat_id, toy_id, name, branch, due_date, due_manual, notified_stages,
+                   source, created_at, updated_at
+            FROM borrowed_toys
+        """
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    select_columns + " WHERE chat_id = ?", (chat_id,)
+                ).fetchall()
+                existing = {row["toy_id"]: row for row in rows}
+
+                for toy_id, loan in site.items():
+                    old = existing.get(toy_id)
+                    name = (getattr(loan, "name", "") or "").strip() or toy_id
+                    due_date = getattr(loan, "due_date", None) or None
+                    old_branch = (old["branch"] or "") if old is not None else ""
+                    branch = getattr(loan, "branch", None) or old_branch
+
+                    if old is None:
+                        conn.execute(
+                            """
+                            INSERT INTO borrowed_toys
+                                (chat_id, toy_id, name, branch, due_date, due_manual, source)
+                            VALUES (?, ?, ?, ?, ?, 0, 'site')
+                            """,
+                            (chat_id, toy_id, name, branch, due_date),
+                        )
+                        added_ids.append(toy_id)
+                        continue
+
+                    was_manual = bool(old["due_manual"])
+                    if was_manual and old["due_date"]:
+                        # A date the user entered by hand stays authoritative.
+                        effective_due = old["due_date"]
+                        is_manual = 1
+                    else:
+                        effective_due = due_date or old["due_date"]
+                        is_manual = 0
+                    changed = (old["due_date"] or "") != (effective_due or "")
+                    stages = "" if changed else (old["notified_stages"] or "")
+                    conn.execute(
+                        """
+                        UPDATE borrowed_toys
+                        SET name = ?, branch = ?, due_date = ?, due_manual = ?,
+                            notified_stages = ?, source = 'site',
+                            updated_at = datetime('now', 'localtime')
+                        WHERE chat_id = ? AND toy_id = ?
+                        """,
+                        (
+                            name,
+                            branch,
+                            effective_due,
+                            is_manual,
+                            stages,
+                            chat_id,
+                            toy_id,
+                        ),
+                    )
+                    if changed:
+                        updated_ids.append(toy_id)
+
+                for toy_id, old in existing.items():
+                    if toy_id in site:
+                        continue
+                    if (old["source"] or "manual") != "site":
+                        continue
+                    conn.execute(
+                        "DELETE FROM borrowed_toys WHERE chat_id = ? AND toy_id = ?",
+                        (chat_id, toy_id),
+                    )
+                    removed.append(self._row_to_borrowed(old))
+
+                conn.commit()
+                current = {
+                    row["toy_id"]: self._row_to_borrowed(row)
+                    for row in conn.execute(
+                        select_columns + " WHERE chat_id = ?", (chat_id,)
+                    ).fetchall()
+                }
+            finally:
+                conn.close()
+
+        return BorrowedSyncResult(
+            added=[current[toy_id] for toy_id in added_ids if toy_id in current],
+            updated=[current[toy_id] for toy_id in updated_ids if toy_id in current],
+            removed=removed,
+        )
+
+    async def get_known_chat_ids(self) -> set[int]:
+        """Every chat the bot has ever stored something for."""
+        return await asyncio.to_thread(self._get_known_chat_ids_sync)
+
+    def _get_known_chat_ids_sync(self) -> set[int]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                chat_ids: set[int] = set()
+                for table in ("chat_settings", "monitored_toys", "borrowed_toys"):
+                    for row in conn.execute(f"SELECT DISTINCT chat_id FROM {table}"):
+                        chat_ids.add(int(row["chat_id"]))
+                return chat_ids
             finally:
                 conn.close()
 

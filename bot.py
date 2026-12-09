@@ -51,11 +51,15 @@ from crawler import (
     BRANCH_LIST,
     PAGE_SIZE,
     ChildroomDay,
+    LibraryError,
+    LibraryUnavailable,
+    MyLoan,
     ToyInfo,
     ToySearchResult,
     fetch_toy_image,
     get_childroom_day,
     get_childroom_nearest_open,
+    get_my_loans,
     get_toy_info,
     search_branch_page,
     search_toys,
@@ -82,6 +86,19 @@ DUE_NOTIFY_HOUR = int(os.environ.get("DUE_NOTIFY_HOUR", "9"))
 DUE_CHECK_INTERVAL_SECONDS = 300
 DUE_REMINDER_STAGES = {7: "d7", 3: "d3", 1: "d1", 0: "d0"}
 WEEKDAYS_KO = "월화수목금토일"
+
+# Site account sync (마이페이지 → 대여관리). Disabled until both are provided.
+LIBRARY_ID = os.environ.get("LIBRARY_ID", "").strip()
+LIBRARY_PW = os.environ.get("LIBRARY_PW", "").strip()
+# group: only group chats (chat_id < 0), all: every chat, off: disabled.
+LIBRARY_SYNC_SCOPE = os.environ.get("LIBRARY_SYNC_SCOPE", "group").strip().lower()
+LIBRARY_SYNC_CHAT_IDS: set[int] = set()
+for _raw_chat_id in os.environ.get("LIBRARY_SYNC_CHAT_IDS", "").split(","):
+    try:
+        LIBRARY_SYNC_CHAT_IDS.add(int(_raw_chat_id.strip()))
+    except ValueError:
+        continue
+
 
 # Branch aliases accepted by /지점 and the one-off @branch search syntax.
 BRANCH_ALIASES: dict[str, str | None] = {
@@ -1550,8 +1567,9 @@ async def cmd_borrowed(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not msg or not chat:
         return
 
+    sync_on = _library_sync_enabled(chat.id)
     toys = await STORE.get_borrowed_toys(chat.id)
-    if not toys:
+    if not toys and not sync_on:
         await msg.reply_text(
             "📚 현재 등록된 빌린 장난감이 없습니다.\n\n"
             "<code>/빌림 &lt;고유번호&gt;</code> 명령어로 등록해보세요!\n"
@@ -1563,11 +1581,18 @@ async def cmd_borrowed(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     today = date.today()
     notice = await msg.reply_text("🔄 빌린 장난감 상태를 확인 중입니다...")
+    sync_note = "🔄 <i>사이트 대여현황 기준</i>" if sync_on else ""
     try:
         remaining, returned = await _refresh_borrowed_toys(chat.id, toys)
+    except LibraryUnavailable as e:
+        logger.warning("Site loan list unavailable for chat %d: %s", chat.id, e)
+        remaining, returned = toys, []
+        sync_note = f"⚠️ {html.escape(str(e))} — 저장된 목록 기준입니다."
     except Exception as e:
         logger.error("Failed to refresh borrowed toys for chat %d: %s", chat.id, e)
         remaining, returned = toys, []
+        if sync_on:
+            sync_note = "⚠️ 사이트 대여현황을 불러오지 못했습니다 — 저장된 목록 기준입니다."
 
     notes = [
         f"✅ 반납 완료로 확인되어 제외: <b>{html.escape(toy.name)}</b> "
@@ -1582,7 +1607,8 @@ async def cmd_borrowed(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             "<code>/빌림 &lt;고유번호&gt;</code> 명령어로 등록해보세요!"
         ]
 
-    first = ("\n".join(notes) + "\n\n" if notes else "") + pages[0]
+    header_lines = [line for line in (sync_note, *notes) if line]
+    first = ("\n".join(header_lines) + "\n\n" if header_lines else "") + pages[0]
     try:
         await notice.edit_text(
             first,
@@ -1650,8 +1676,13 @@ async def cmd_return(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     success = await STORE.remove_borrowed_toy(chat.id, toy_id)
     if success:
         name = toy.name if toy else toy_id
+        site_note = ""
+        if toy is not None and toy.source == "site" and _library_sync_enabled(chat.id):
+            site_note = (
+                "\n\n<i>사이트 대여현황에 아직 남아 있으면 다음 동기화에서 다시 표시됩니다.</i>"
+            )
         await msg.reply_text(
-            f"✅ <b>{html.escape(name)}</b> (<code>{html.escape(toy_id)}</code>) 반납 완료로 처리했습니다.",
+            f"✅ <b>{html.escape(name)}</b> (<code>{html.escape(toy_id)}</code>) 반납 완료로 처리했습니다.{site_note}",
             parse_mode=ParseMode.HTML,
             reply_markup=MAIN_KEYBOARD,
         )
@@ -1678,13 +1709,19 @@ async def handle_toy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         toy_id = data.split(":", 1)[1].strip().upper()
         chat_id = query.message.chat_id
         toys = await STORE.get_borrowed_toys(chat_id)
-        toy_name = next((t.name for t in toys if t.toy_id == toy_id), toy_id)
+        toy = next((t for t in toys if t.toy_id == toy_id), None)
+        toy_name = toy.name if toy else toy_id
 
         success = await STORE.remove_borrowed_toy(chat_id, toy_id)
         if success:
+            site_note = ""
+            if toy is not None and toy.source == "site" and _library_sync_enabled(chat_id):
+                site_note = (
+                    "\n\n<i>사이트 대여현황에 아직 남아 있으면 다음 동기화에서 다시 표시됩니다.</i>"
+                )
             await query.answer(f"{toy_name} 반납 완료")
             await query.edit_message_text(
-                f"✅ <b>{html.escape(toy_name)}</b> (<code>{html.escape(toy_id)}</code>) 반납 완료로 처리했습니다.",
+                f"✅ <b>{html.escape(toy_name)}</b> (<code>{html.escape(toy_id)}</code>) 반납 완료로 처리했습니다.{site_note}",
                 parse_mode=ParseMode.HTML,
             )
         else:
@@ -2176,6 +2213,97 @@ def _borrowed_lock(chat_id: int) -> asyncio.Lock:
     return lock
 
 
+def _library_sync_enabled(chat_id: int) -> bool:
+    """Whether the site's loan list is the source of truth for this chat."""
+    if not (LIBRARY_ID and LIBRARY_PW):
+        return False
+    if LIBRARY_SYNC_SCOPE == "off":
+        return False
+    if LIBRARY_SYNC_CHAT_IDS:
+        return chat_id in LIBRARY_SYNC_CHAT_IDS
+    if LIBRARY_SYNC_SCOPE == "all":
+        return True
+    return chat_id < 0
+
+
+async def _fetch_site_loans(force: bool = False) -> list[MyLoan]:
+    return await get_my_loans(LIBRARY_ID, LIBRARY_PW, force=force)
+
+
+async def _sync_site_borrowed(chat_id: int, loans: list[MyLoan]):
+    async with _borrowed_lock(chat_id):
+        result = await STORE.sync_borrowed_toys(chat_id, loans)
+    # The site's loan table has no branch column, so look up only the toys that
+    # were just added (once per toy) and keep every other row untouched.
+    pending = [toy for toy in result.added if not toy.branch]
+    if pending:
+        infos = await _fetch_infos({toy.toy_id for toy in pending})
+        for toy in pending:
+            info = infos.get(toy.toy_id)
+            branch = (getattr(info, "branch", None) or "").strip() if info else ""
+            if not branch:
+                continue
+            try:
+                await STORE.upsert_borrowed_toy(
+                    chat_id,
+                    toy.toy_id,
+                    toy.name,
+                    branch,
+                    toy.due_date,
+                    manual_due=None,
+                    source=None,
+                )
+            except Exception as e:
+                logger.warning(
+                    "Failed to save branch for %s: %s", toy.toy_id, e
+                )
+    return result
+
+
+def _due_tag(toy: BorrowedToy) -> str:
+    if not toy.due_date:
+        return ""
+    try:
+        due = date.fromisoformat(toy.due_date)
+    except ValueError:
+        return ""
+    return f" · 반납 {due.month}/{due.day}"
+
+
+async def _announce_sync_changes(
+    application: Application,
+    chat_id: int,
+    added: list[BorrowedToy],
+    removed: list[BorrowedToy],
+) -> None:
+    """Tell the chat about toys the site added or that were returned."""
+    lines: list[str] = []
+    if removed:
+        items = "\n".join(
+            f"• <b>{html.escape(toy.name)}</b> (<code>{html.escape(toy.toy_id)}</code>)"
+            for toy in removed
+        )
+        lines.append(f"✅ <b>반납 완료로 확인되었습니다</b>\n{items}")
+    if added:
+        items = "\n".join(
+            f"• <b>{html.escape(toy.name)}</b> (<code>{html.escape(toy.toy_id)}</code>){_due_tag(toy)}"
+            for toy in added
+        )
+        lines.append(f"➕ <b>새로 빌린 장난감이 등록되었습니다</b>\n{items}")
+    if not lines:
+        return
+
+    try:
+        await application.bot.send_message(
+            chat_id=chat_id,
+            text="\n\n".join(lines),
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+    except Exception as e:
+        logger.error("Failed to send sync notice to chat %d: %s", chat_id, e)
+
+
 async def _fetch_infos(toy_ids: set[str]) -> dict[str, ToyInfo | None]:
     """Fetch each unique toy once (no branch lookup) with a tiny result cache."""
     now = time.monotonic()
@@ -2248,7 +2376,17 @@ async def _apply_borrowed_infos(
 async def _refresh_borrowed_toys(
     chat_id: int, toys: list[BorrowedToy]
 ) -> tuple[list[BorrowedToy], list[BorrowedToy]]:
-    """Refresh a chat's borrowed toys on demand (/빌린목록)."""
+    """Refresh a chat's borrowed toys on demand (/빌린목록).
+
+    Site-linked chats take the site's loan list as the source of truth; every
+    other chat keeps the per-toy detail lookup.
+    """
+    if _library_sync_enabled(chat_id):
+        loans = await _fetch_site_loans(force=True)
+        result = await _sync_site_borrowed(chat_id, loans)
+        remaining = await STORE.get_borrowed_toys(chat_id)
+        return remaining, result.removed
+
     infos = await _fetch_infos({toy.toy_id for toy in toys})
     async with _borrowed_lock(chat_id):
         current = await STORE.get_borrowed_toys(chat_id)
@@ -2256,11 +2394,16 @@ async def _refresh_borrowed_toys(
 
 
 async def _check_borrowed_toys(
-    application: Application, chat_id: int, infos: dict[str, ToyInfo | None]
+    application: Application,
+    chat_id: int,
+    infos: dict[str, ToyInfo | None],
+    only_ids: set[str] | None = None,
 ) -> None:
     """Auto-remove toys the site reports as rentable again."""
     async with _borrowed_lock(chat_id):
         toys = await STORE.get_borrowed_toys(chat_id)
+        if only_ids is not None:
+            toys = [toy for toy in toys if toy.toy_id in only_ids]
         if not toys:
             return
         missing = {toy.toy_id for toy in toys} - set(infos)
@@ -2349,6 +2492,12 @@ async def _run_check_pass(
     for toy in await STORE.get_all_borrowed_toys():
         groups.setdefault(toy.chat_id, ([], []))[1].append(toy)
 
+    # Site-linked chats are polled even when their local list is empty,
+    # otherwise a newly borrowed toy would never be discovered.
+    if LIBRARY_ID and LIBRARY_PW and LIBRARY_SYNC_SCOPE != "off":
+        for chat_id in await STORE.get_known_chat_ids():
+            groups.setdefault(chat_id, ([], []))
+
     due: list[tuple[int, int]] = []
     for chat_id in groups:
         interval_min = await STORE.get_interval(chat_id, DEFAULT_INTERVAL_MINUTES)
@@ -2360,16 +2509,44 @@ async def _run_check_pass(
     if not due:
         return
 
-    # One lookup per unique toy, shared by every chat in this pass.
+    # One site fetch per pass, shared by every chat that follows the account.
+    sync_chats = {
+        chat_id for chat_id, _ in due if _library_sync_enabled(chat_id)
+    }
+    site_loans: list[MyLoan] | None = None
+    if sync_chats:
+        try:
+            site_loans = await _fetch_site_loans()
+        except LibraryError as e:
+            logger.warning("Library sync skipped: %s", e)
+
+    # One lookup per unique toy, shared by every chat in this pass. Borrowed
+    # toys of synced chats come from the loan list, so they need no lookup.
     toy_ids: set[str] = set()
     for chat_id, _ in due:
         monitored, borrowed = groups[chat_id]
         toy_ids.update(toy.toy_id for toy in monitored)
-        toy_ids.update(toy.toy_id for toy in borrowed)
-    infos = await _fetch_infos(toy_ids)
+        if site_loans is None or chat_id not in sync_chats:
+            toy_ids.update(toy.toy_id for toy in borrowed)
+        else:
+            # Manually registered leftovers still need a detail lookup.
+            toy_ids.update(toy.toy_id for toy in borrowed if toy.source != "site")
+    infos = await _fetch_infos(toy_ids) if toy_ids else {}
 
     for chat_id, interval_min in due:
         monitored, borrowed = groups[chat_id]
+        synced = site_loans is not None and chat_id in sync_chats
+        if synced:
+            try:
+                result = await _sync_site_borrowed(chat_id, site_loans)
+            except Exception as e:
+                logger.error("Site sync failed for chat %d: %s", chat_id, e)
+                synced = False
+            else:
+                await _announce_sync_changes(
+                    application, chat_id, result.added, result.removed
+                )
+
         logger.info(
             "Checking %d monitored + %d borrowed toys for chat %d (interval: %dm)",
             len(monitored),
@@ -2379,7 +2556,15 @@ async def _run_check_pass(
         )
         if monitored:
             await _check_monitored_toys(application, chat_id, monitored, infos)
-        if borrowed:
+        if synced:
+            # Only manually registered toys still need a detail lookup.
+            current = await STORE.get_borrowed_toys(chat_id)
+            manual_ids = {toy.toy_id for toy in current if toy.source != "site"}
+            if manual_ids:
+                await _check_borrowed_toys(
+                    application, chat_id, infos, only_ids=manual_ids
+                )
+        elif borrowed:
             await _check_borrowed_toys(application, chat_id, infos)
 
 

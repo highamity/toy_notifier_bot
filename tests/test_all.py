@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import time
 import unittest
+import urllib.parse
 from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -27,10 +28,12 @@ from bot import (
     handle_plain_text_search,
     handle_search_page,
 )
+import crawler
 from crawler import (
     BranchSearchPage,
     ChildroomDay,
     ChildroomSlot,
+    MyLoan,
     ToyInfo,
     ToySearchResult,
     _parse_childroom_slot,
@@ -50,6 +53,17 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
         bot.STORE = self.store
         self._orig_username = bot.BOT_USERNAME
         bot.BOT_USERNAME = "test_bot"
+        self._orig_library = (
+            bot.LIBRARY_ID,
+            bot.LIBRARY_PW,
+            bot.LIBRARY_SYNC_SCOPE,
+            bot.LIBRARY_SYNC_CHAT_IDS,
+        )
+        bot.LIBRARY_ID = ""
+        bot.LIBRARY_PW = ""
+        bot.LIBRARY_SYNC_SCOPE = "group"
+        bot.LIBRARY_SYNC_CHAT_IDS = set()
+        crawler.reset_library_session()
         bot.LAST_AUTO_SEARCH.clear()
         bot.INFO_CACHE.clear()
         bot.BORROWED_LOCKS.clear()
@@ -57,6 +71,13 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         bot.STORE = self._orig_store
         bot.BOT_USERNAME = self._orig_username
+        (
+            bot.LIBRARY_ID,
+            bot.LIBRARY_PW,
+            bot.LIBRARY_SYNC_SCOPE,
+            bot.LIBRARY_SYNC_CHAT_IDS,
+        ) = self._orig_library
+        crawler.reset_library_session()
         if self.test_db.exists():
             self.test_db.unlink()
 
@@ -1114,6 +1135,342 @@ class TestToyNotifier(unittest.IsolatedAsyncioTestCase):
             await bot._run_check_pass(application, last_run)
 
         self.assertEqual(lookup.await_count, 1)
+
+    # ------------------------------------------------------------------
+    # Site account sync (마이페이지 → 대여관리)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _loan_fixture(name: str) -> str:
+        path = Path(__file__).resolve().parent / "fixtures" / name
+        return path.read_text(encoding="utf-8")
+
+    def test_parse_loan_page(self):
+        html = self._loan_fixture("loan_page1.html")
+        loans, max_page = crawler.parse_loan_page(html)
+
+        self.assertEqual(max_page, 2)
+        self.assertEqual(
+            [loan.toy_id for loan in loans],
+            ["JR00001", "9780000000001", "JR00002", "JR00003"],
+        )
+        self.assertEqual(
+            [loan.toy_id for loan in loans if loan.active], ["JR00001", "JR00002"]
+        )
+        first = loans[0]
+        self.assertEqual(first.name, "테스트 장난감 하나")
+        self.assertEqual(first.loan_date, "2026-11-01")
+        self.assertEqual(first.due_date, "2026-12-20")
+        self.assertIsNone(first.return_date)
+        self.assertEqual(loans[1].return_date, "2026-10-10")
+        self.assertFalse(loans[1].active)
+        self.assertFalse(loans[3].active)  # cancelled request
+
+    async def test_library_site_logs_in_and_reads_all_pages(self):
+        page1 = self._loan_fixture("loan_page1.html")
+        page2 = self._loan_fixture("loan_page2.html")
+        requests: list[tuple[str, bytes | None]] = []
+
+        class FakeSite(crawler.LibrarySite):
+            def _open(self, url, data=None, referer=None):
+                requests.append((url, data))
+                if url == crawler.LIBRARY_LOGIN_POST_URL:
+                    return "<html>login</html>"
+                if data is not None:
+                    return page2
+                return page1
+
+        site = FakeSite("tester", "secret")
+        loans = site.fetch_active_loans()
+
+        self.assertEqual(
+            [loan.toy_id for loan in loans], ["JR00001", "JR00002", "JR00004"]
+        )
+        logins = [item for item in requests if item[0] == crawler.LIBRARY_LOGIN_POST_URL]
+        self.assertEqual(len(logins), 1)
+        form = urllib.parse.parse_qs((logins[0][1] or b"").decode())
+        self.assertEqual(form["user_id"], ["tester"])
+        self.assertEqual(form["user_pwd"], ["secret"])
+
+        page_posts = [item for item in requests if item[0] == crawler.SEARCH_URL]
+        self.assertEqual(len(page_posts), 1)
+        body = (page_posts[0][1] or b"").decode()
+        self.assertIn("board=list", body)
+        self.assertIn("page=2", body)
+        self.assertIn("boardtype=plend", body)
+
+    async def test_library_site_relogins_on_expired_session(self):
+        page1 = self._loan_fixture("loan_page1.html")
+        signed_out = (
+            '<script>location.href = "../main/main.php?categoryid=01&menuid=01&groupid=00";'
+            "</script>"
+        )
+        calls = {"login": 0, "loan": 0}
+
+        class FakeSite(crawler.LibrarySite):
+            def _open(self, url, data=None, referer=None):
+                if url == crawler.LIBRARY_LOGIN_POST_URL:
+                    calls["login"] += 1
+                    return "<html>ok</html>"
+                calls["loan"] += 1
+                return signed_out if calls["loan"] == 1 else page1
+
+        site = FakeSite("tester", "secret")
+        loans = site.fetch_active_loans()
+
+        self.assertEqual(calls["login"], 2)  # initial login + one retry
+        self.assertEqual(
+            [loan.toy_id for loan in loans], ["JR00001", "JR00002"]
+        )
+
+    async def test_library_site_raises_auth_error_when_login_never_works(self):
+        signed_out = (
+            '<script>location.href = "../main/main.php?categoryid=01&menuid=01&groupid=00";'
+            "</script>"
+        )
+
+        class FakeSite(crawler.LibrarySite):
+            def _open(self, url, data=None, referer=None):
+                return signed_out
+
+        site = FakeSite("tester", "wrong")
+        with self.assertRaises(crawler.LibraryAuthError):
+            site.fetch_active_loans()
+
+    async def test_get_my_loans_caches_and_backs_off(self):
+        crawler.reset_library_session()
+        loans = [MyLoan("JR00001", "테스트", active=True)]
+        fake = MagicMock()
+        fake.fetch_active_loans.return_value = loans
+        with patch.object(crawler, "LibrarySite", return_value=fake):
+            first = await crawler.get_my_loans("tester", "secret")
+            second = await crawler.get_my_loans("tester", "secret")
+
+        self.assertEqual(len(first), 1)
+        self.assertEqual(len(second), 1)
+        self.assertEqual(fake.fetch_active_loans.call_count, 1)
+
+        crawler.reset_library_session()
+        failing = MagicMock()
+        failing.fetch_active_loans.side_effect = crawler.LibraryAuthError("로그인 실패")
+        with patch.object(crawler, "LibrarySite", return_value=failing):
+            with self.assertRaises(crawler.LibraryAuthError):
+                await crawler.get_my_loans("tester", "wrong")
+            with self.assertRaises(crawler.LibraryUnavailable):
+                await crawler.get_my_loans("tester", "wrong")
+
+        # The backoff window prevents a second login attempt.
+        self.assertEqual(failing.fetch_active_loans.call_count, 1)
+
+    def test_library_sync_scope(self):
+        bot.LIBRARY_ID = "tester"
+        bot.LIBRARY_PW = "secret"
+        bot.LIBRARY_SYNC_SCOPE = "group"
+        self.assertTrue(bot._library_sync_enabled(-100))
+        self.assertFalse(bot._library_sync_enabled(100))
+
+        bot.LIBRARY_SYNC_SCOPE = "all"
+        self.assertTrue(bot._library_sync_enabled(100))
+
+        bot.LIBRARY_SYNC_SCOPE = "off"
+        self.assertFalse(bot._library_sync_enabled(-100))
+
+        bot.LIBRARY_SYNC_SCOPE = "group"
+        bot.LIBRARY_SYNC_CHAT_IDS = {-100}
+        self.assertTrue(bot._library_sync_enabled(-100))
+        self.assertFalse(bot._library_sync_enabled(-200))
+
+        bot.LIBRARY_PW = ""
+        self.assertFalse(bot._library_sync_enabled(-100))
+
+    async def test_sync_borrowed_toys_lifecycle(self):
+        chat_id = -1000
+        result = await self.store.sync_borrowed_toys(
+            chat_id,
+            [
+                MyLoan("jr00001", "테스트 장난감 하나", due_date="2026-12-20", active=True),
+                MyLoan("JR00002", "테스트 장난감 둘", active=True),
+            ],
+        )
+        self.assertEqual(
+            sorted(toy.toy_id for toy in result.added), ["JR00001", "JR00002"]
+        )
+        toys = await self.store.get_borrowed_toys(chat_id)
+        self.assertEqual([toy.toy_id for toy in toys], ["JR00001", "JR00002"])
+        self.assertTrue(all(toy.source == "site" for toy in toys))
+
+        result = await self.store.sync_borrowed_toys(
+            chat_id,
+            [MyLoan("JR00002", "테스트 장난감 둘", due_date="2026-12-05", active=True)],
+        )
+        self.assertEqual([toy.toy_id for toy in result.removed], ["JR00001"])
+        self.assertEqual([toy.toy_id for toy in result.updated], ["JR00002"])
+        toys = await self.store.get_borrowed_toys(chat_id)
+        self.assertEqual(len(toys), 1)
+        self.assertEqual(toys[0].due_date, "2026-12-05")
+
+        result = await self.store.sync_borrowed_toys(chat_id, [])
+        self.assertEqual([toy.toy_id for toy in result.removed], ["JR00002"])
+        self.assertEqual(await self.store.get_borrowed_toys(chat_id), [])
+
+    async def test_sync_borrowed_toys_keeps_manual_entries(self):
+        chat_id = -1001
+        await self.store.upsert_borrowed_toy(
+            chat_id, "JR00009", "직접 등록", "명륜점", "2026-12-09", manual_due=True
+        )
+        await self.store.upsert_borrowed_toy(
+            chat_id, "JR00010", "사이트에 없음", "", "2026-12-11", manual_due=True
+        )
+
+        result = await self.store.sync_borrowed_toys(
+            chat_id,
+            [MyLoan("JR00009", "사이트 이름", due_date="2026-12-01", active=True)],
+        )
+        self.assertEqual(result.added, [])
+        self.assertEqual(result.removed, [])
+
+        toys = {toy.toy_id: toy for toy in await self.store.get_borrowed_toys(chat_id)}
+        promoted = toys["JR00009"]
+        self.assertEqual(promoted.source, "site")
+        self.assertEqual(promoted.name, "사이트 이름")
+        self.assertEqual(promoted.due_date, "2026-12-09")  # manual date wins
+        self.assertTrue(promoted.due_manual)
+        self.assertEqual(promoted.branch, "명륜점")
+        self.assertEqual(toys["JR00010"].source, "manual")
+
+    async def test_sync_keeps_due_date_when_site_has_none(self):
+        chat_id = -1002
+        await self.store.sync_borrowed_toys(
+            chat_id, [MyLoan("JR00011", "테스트", due_date="2026-12-01", active=True)]
+        )
+        await self.store.sync_borrowed_toys(
+            chat_id, [MyLoan("JR00011", "테스트", due_date=None, active=True)]
+        )
+        toy = (await self.store.get_borrowed_toys(chat_id))[0]
+        self.assertEqual(toy.due_date, "2026-12-01")
+        self.assertEqual(toy.source, "site")
+
+    async def test_check_pass_syncs_group_chat_from_site(self):
+        chat_id = -1100
+        bot.LIBRARY_ID = "tester"
+        bot.LIBRARY_PW = "secret"
+        bot.LIBRARY_SYNC_SCOPE = "group"
+        # The group is known to the bot through its /주기 setting.
+        await self.store.set_interval(chat_id, 60)
+        application = MagicMock()
+        application.bot.send_message = AsyncMock()
+        loans = [
+            MyLoan("JR00001", "테스트 장난감 하나", due_date="2026-12-20", active=True)
+        ]
+
+        with patch.object(
+            bot, "get_my_loans", AsyncMock(return_value=loans)
+        ) as fetch, patch.object(
+            bot, "get_toy_info", AsyncMock(return_value=None)
+        ) as lookup:
+            await bot._run_check_pass(application, {})
+
+        fetch.assert_awaited_once()
+        # Only the newly added toy needs a branch lookup; no availability checks.
+        self.assertEqual(lookup.await_count, 1)
+        self.assertEqual(lookup.await_args.args[0], "JR00001")
+        toys = await self.store.get_borrowed_toys(chat_id)
+        self.assertEqual([toy.toy_id for toy in toys], ["JR00001"])
+        self.assertEqual(toys[0].source, "site")
+        text = application.bot.send_message.call_args.kwargs["text"]
+        self.assertIn("새로 빌린 장난감", text)
+        self.assertIn("12/20", text)
+
+        # Same list next time -> no message.
+        application.bot.send_message.reset_mock()
+        with patch.object(bot, "get_my_loans", AsyncMock(return_value=loans)):
+            await bot._run_check_pass(application, {})
+        application.bot.send_message.assert_not_awaited()
+
+        # Returned at the library -> removed and announced.
+        with patch.object(bot, "get_my_loans", AsyncMock(return_value=[])):
+            await bot._run_check_pass(application, {})
+        self.assertEqual(await self.store.get_borrowed_toys(chat_id), [])
+        text = application.bot.send_message.call_args.kwargs["text"]
+        self.assertIn("반납 완료", text)
+
+    async def test_check_pass_skips_sync_for_private_chat(self):
+        chat_id = 1200
+        bot.LIBRARY_ID = "tester"
+        bot.LIBRARY_PW = "secret"
+        await self.store.upsert_borrowed_toy(
+            chat_id, "JR00021", "개인 물품", "", "2026-12-01", manual_due=True
+        )
+        application = MagicMock()
+        application.bot.send_message = AsyncMock()
+        info = ToyInfo(
+            toy_id="JR00021",
+            name="개인 물품",
+            is_available=False,
+            status_text="대여중",
+        )
+
+        with patch.object(bot, "get_my_loans", AsyncMock()) as fetch, patch.object(
+            bot, "get_toy_info", AsyncMock(return_value=info)
+        ):
+            await bot._run_check_pass(application, {})
+
+        fetch.assert_not_awaited()
+        self.assertEqual(len(await self.store.get_borrowed_toys(chat_id)), 1)
+
+    async def test_borrowed_list_uses_site_sync_in_group(self):
+        chat_id = -1300
+        bot.LIBRARY_ID = "tester"
+        bot.LIBRARY_PW = "secret"
+        loans = [
+            MyLoan("JR00031", "그룹 장난감", due_date="2026-12-24", active=True)
+        ]
+        update = MagicMock()
+        update.effective_chat.id = chat_id
+        update.effective_message.text = "/빌린목록"
+        notice = AsyncMock()
+        update.effective_message.reply_text = AsyncMock(return_value=notice)
+
+        with patch.object(
+            bot, "get_my_loans", AsyncMock(return_value=loans)
+        ), patch.object(bot, "get_toy_info", AsyncMock(return_value=None)):
+            await bot.cmd_borrowed(update, MagicMock())
+
+        text = notice.edit_text.call_args[0][0]
+        self.assertIn("사이트 대여현황 기준", text)
+        self.assertIn("그룹 장난감", text)
+        self.assertIn("JR00031", text)
+        toys = await self.store.get_borrowed_toys(chat_id)
+        self.assertEqual([toy.source for toy in toys], ["site"])
+
+    async def test_borrowed_list_falls_back_when_site_fails(self):
+        chat_id = -1400
+        bot.LIBRARY_ID = "tester"
+        bot.LIBRARY_PW = "secret"
+        await self.store.upsert_borrowed_toy(
+            chat_id, "JR00041", "저장된 물품", "", "2026-12-02", manual_due=True
+        )
+        update = MagicMock()
+        update.effective_chat.id = chat_id
+        update.effective_message.text = "/빌린목록"
+        notice = AsyncMock()
+        update.effective_message.reply_text = AsyncMock(return_value=notice)
+
+        with patch.object(
+            bot,
+            "get_my_loans",
+            AsyncMock(
+                side_effect=crawler.LibraryUnavailable(
+                    "사이트 대여현황을 불러오지 못했습니다."
+                )
+            ),
+        ):
+            await bot.cmd_borrowed(update, MagicMock())
+
+        text = notice.edit_text.call_args[0][0]
+        self.assertIn("저장된 목록 기준", text)
+        self.assertIn("저장된 물품", text)
+        self.assertEqual(len(await self.store.get_borrowed_toys(chat_id)), 1)
 
     # ------------------------------------------------------------------
     # Branch filters
